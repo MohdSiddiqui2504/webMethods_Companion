@@ -1,0 +1,738 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `KS.ERP.services:receiveKsErpItemMasterMessaging`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00004 |
+| Source Package | KsErpItemMasterMessagingSub |
+| Source Service | receiveKsErpItemMasterMessaging |
+| Source System | ManExternalProcessingConsumer.service:_post |
+| FQN (Top-Level Service) | KS.ERP.services:receiveKsErpItemMasterMessaging |
+| Protocol(s) | HTTP REST (inbound: DELETE / GET / PATCH / POST / PUT); FTP (outbound to FTP Server) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT |
+| Internal Call Chain | receiveKsErpItemMasterMessaging → logPipelineinAudit → isReachable |
+| End-to-End Flow Description | SOURCE (KsErpItemMasterMessagingSub): The 'receiveKsErpItemMasterMessaging' service is the top-level entry point. Transfers processed data to FTP server via 'putFTPFiles'. INTERNAL CHAIN: receiveKsErpItemMasterMessaging → logPipelineinAudit → isReachable. TARGET SYSTEM: FTP Server |
+| Target / End Service | KS.ERP.services:receiveKsErpItemMasterMessaging |
+| Target System | FTP Server |
+| Target Endpoint | FTP Server |
+| Dependent Package(s) | KsErpCommon, KsErpItemMasterMessagingSub |
+| Audit Level | *(not specified in metadata)* |
+| Retry Max | *(not specified in metadata)* |
+| Circuit Breaker | *(not specified in metadata)* |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+The `receiveKsErpItemMasterMessaging` service acts as the top-level HTTP REST entry point for the KS ERP Item Master messaging integration. Its primary business function is to receive inbound Item Master data (encapsulated in a `ShowItemMaster` document), validate system availability, log pipeline state for audit purposes, and then transfer the processed item master data as a file to a remote FTP server.
+
+The integration follows a synchronous Request-Response pattern: a calling system (identified as `ManExternalProcessingConsumer.service:_post`) submits item master information via one of the supported HTTP methods (DELETE, GET, PATCH, POST, or PUT). The service then orchestrates an internal call chain — first confirming that the target environment is reachable (`isReachable`), then capturing pipeline state in an audit log (`logPipelineinAudit`), and finally pushing the item master file content to the FTP server (`putFTPFiles`). Throughout execution, a `publishShowItemMasterResult` result record tracks the outcome, initialised with code `1` and description `Initialized`. If any step within the TRY block fails, a CATCH sequence captures the last error, stores it in the result record's `caughtErrors` array, and re-raises the failure with the error message propagated back to the caller.
+
+End-to-end, this integration bridges an HTTP-facing ERP consumer with an FTP-based file delivery mechanism, carrying item master data (specifically the `bServiceIndicator` field from the `ItemMaster` sub-document) as a flat file named `employee.txt` to a configured remote directory on the FTP server.
+
+## 1.2 Service Description from Source
+
+> *(The `node_comment` field in the source `node.ndf` file is empty — no developer description text was provided.)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Initialisation (MAP — "Init"):** Pipeline variables `ShowItemMaster` (typed as `KS.ERP:ShowItemMaster`) and `publishShowItemMasterResult` (typed as `KS.commons:resultType`) are declared. The result record is initialised with `code = 1` and `description = "Initialized"`.
+2. **TRY Sequence begins:** A SEQUENCE block with `EXIT-ON="FAILURE"` and `FORM="TRY"` wraps the main processing logic.
+3. **Step 1 — Reachability Check:** `KS.ERP:isReachable` is invoked to verify that the target environment or dependent system is available. No explicit input/output mappings are applied to this call.
+4. **Step 2 — Audit Logging:** `KS.commons:logPipelineinAudit` is invoked to capture the current pipeline state for auditing purposes. No explicit input/output mappings are applied.
+5. **Step 3 — FTP File Transfer (`Demo_CommonUtils.ftp:putFTPFiles`):** An INPUT map assembles the FTP connection parameters (`ftpParams`: host `123.10.34.66`, port `5555`, username `Administrator`, password `hello`) and file transfer details (`fileDetails`: `data` mapped from `ShowItemMaster/ItemMaster/bServiceIndicator`, `filename = employee.txt`). The service then transfers the file to the FTP server.
+6. **CATCH Sequence (on failure):** If any step in the TRY block raises a failure:
+   - `pub.flow:getLastError` retrieves the last error as `lastError` (typed `pub.event:exceptionInfo`).
+   - An OUTPUT map copies `lastError` into `publishShowItemMasterResult/caughtErrors[0]` and drops the raw `lastError` variable from the pipeline.
+   - An `EXIT` node re-signals `FAILURE`, using `%publishShowItemMasterResult/caughtErrors[0]/error%` as the failure message, propagating the error back to the caller.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ShowItemMaster` | Record (recref → `KS.ERP:ShowItemMaster`) | The top-level Item Master document received from the calling system. Contains item master data including the nested `ItemMaster` record and its fields (e.g., `bServiceIndicator`). |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(none defined)* | — | The `sig_out` signature block in `node.ndf` declares no output fields. The service produces side effects (FTP file transfer) and internal pipeline variables but does not return a formally declared output document to the caller. |
+
+> **Note:** The `publishShowItemMasterResult` variable (`KS.commons:resultType`) is used internally during flow execution and in error handling, but it is not declared as a formal output signature field.
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (`svc_type: flow`, `svc_subtype: default`) |
+| Signature Type | `java 3.5` |
+| Stateless | `yes` |
+| Audit Level | `off` (`audit_level: off`, `auditoption: 0`) |
+| Audit on Start | `false` |
+| Audit on Stop | `false` |
+| Audit on Error | `true` |
+| Retry Max | `0` |
+| Retry Interval | `0` |
+| Circuit Breaker Enabled | `false` |
+| Circuit Breaker — Failure Event | `1` |
+| Circuit Breaker — Timeout Period | `60` seconds |
+| Circuit Breaker — Failure Threshold | `5` |
+| Circuit Breaker — Failure Period | `60` seconds |
+| Circuit Breaker — Open Action | `1` |
+| Circuit Breaker — Reset Period | `300` seconds |
+| Circuit Breaker — Cancel Thread on Timeout | `false` |
+| Caching | `no` |
+| Cache TTL | `15` |
+| Prefetch | `no` |
+| Pipeline Cleanup | `true` (FLOW `CLEANUP="true"`) |
+| Input Validation | `none` |
+| Output Validation | `none` |
+| Max Concurrent Requests | `20` (limit not enabled) |
+| Allowed HTTP Methods | `TRACE`, `HEAD`, `DELETE`, `POST`, `GET`, `OPTIONS`, `PUT`, `PATCH` |
+| Pipeline Option | `1` |
+| Is Public | `false` |
+| System Service | `no` |
+| Check Internal ACLs | `no` |
+| Modifiable | `true` |
+
+---
+
+# 3. Detailed Flow Logic
+
+The overall flow is structured as a top-level FLOW with `CLEANUP="true"`, containing three principal blocks executed sequentially: (1) an initialisation MAP step, (2) a TRY SEQUENCE block that performs all main processing logic, and (3) a CATCH SEQUENCE block that handles any failures propagated from the TRY block. The TRY/CATCH pattern ensures that failures anywhere in the main processing chain are caught, contextualised with error detail, and re-raised as a structured failure to the caller. No BRANCH, LOOP, or REPEAT constructs are present.
+
+---
+
+### 3.1 Step 1 — MAP: Init
+
+**Type:** MAP (STANDALONE mode)
+
+**Purpose:** Initialises the pipeline by declaring the two primary working variables and setting the initial state of the result record.
+
+**Input mappings (MAPSOURCE):** Empty — no pipeline variables are read as sources; all values are set via MAPSET literals.
+
+**Output mappings (MAPTARGET):**
+
+| Target Variable | Type | Initial Value |
+|---|---|---|
+| `xml/ShowItemMaster` | recref → `KS.ERP:ShowItemMaster` | *(declared, not set — container only)* |
+| `xml/publishShowItemMasterResult` | recref → `KS.commons:resultType` | *(declared, values set below)* |
+
+**MAPSET literal assignments:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `publishShowItemMasterResult/code` | `1` | Integer type. Comment: `0 - success; <0 transient error; >0 permanent error`. Value `1` indicates a positive/permanent non-success initial state; updated downstream. |
+| `publishShowItemMasterResult/description` | `Initialized` | String type. Marks the result as having been initialised but not yet processed. |
+
+---
+
+### 3.2 Step 2 — TRY SEQUENCE
+
+**Type:** SEQUENCE (`EXIT-ON="FAILURE"`, `FORM="TRY"`)
+
+**Purpose:** Wraps the three main processing steps. If any INVOKE within this sequence fails, control transfers to the CATCH sequence. The sequence exits on first failure.
+
+---
+
+### 3.3 Step 2a — INVOKE: `KS.ERP:isReachable`
+
+**Service called:** `KS.ERP:isReachable`
+**Package:** KsErpCommon (inferred from namespace)
+**Validate-In / Validate-Out:** `$none`
+
+**Purpose:** Checks whether the target system or dependent infrastructure is reachable and operational before proceeding with data processing.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `KS.ERP:isReachable` | Custom availability check service |
+| Input Map | None | No explicit INPUT map; relies on pipeline pass-through |
+| Output Map | None | No explicit OUTPUT map |
+| Validate-In | `$none` | No input validation enforced |
+| Validate-Out | `$none` | No output validation enforced |
+| On Failure | Propagated to CATCH | TRY block exits, CATCH sequence executes |
+
+**Key output noted in MAPSOURCE of later step:** The `isAvailable` string field (options: `true`/`false`) appears in the pipeline after this invocation and is visible as a source variable in the `putFTPFiles` INPUT map's MAPSOURCE declaration — indicating that `isReachable` outputs an `isAvailable` flag to the pipeline.
+
+---
+
+### 3.4 Step 2b — INVOKE: `KS.commons:logPipelineinAudit`
+
+**Service called:** `KS.commons:logPipelineinAudit`
+**Package:** KsErpCommon / KS.commons namespace
+**Validate-In / Validate-Out:** `$none`
+
+**Purpose:** Captures and persists a snapshot of the current pipeline state to an audit store. This provides traceability and diagnostic capability for the item master processing flow.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `KS.commons:logPipelineinAudit` | Common audit logging service |
+| Input Map | None | No explicit INPUT map; full pipeline passed implicitly |
+| Output Map | None | No explicit OUTPUT map |
+| Validate-In | `$none` | No input validation enforced |
+| Validate-Out | `$none` | No output validation enforced |
+| On Failure | Propagated to CATCH | TRY block exits, CATCH sequence executes |
+
+---
+
+### 3.5 Step 2c — INVOKE: `Demo_CommonUtils.ftp:putFTPFiles`
+
+**Service called:** `Demo_CommonUtils.ftp:putFTPFiles`
+**Package:** Demo_CommonUtils
+**Validate-In / Validate-Out:** `$none`
+
+**Purpose:** Transfers the item master file content to the remote FTP server. An INPUT map is applied before invocation to assemble the FTP connection parameters and file details.
+
+**INPUT MAP — MAPSOURCE variables visible:**
+
+| Variable | Type | Source |
+|---|---|---|
+| `ShowItemMaster` | recref → `KS.ERP:ShowItemMaster` | Pipeline (from Init step) |
+| `publishShowItemMasterResult` | recref → `KS.commons:resultType` | Pipeline (from Init step) |
+| `isAvailable` | String (`true`/`false`) | Pipeline (output of `isReachable`) |
+
+**INPUT MAP — MAPTARGET structure assembled for `putFTPFiles`:**
+
+```
+putFTPFiles input
+├── ftpParams (record)
+│   ├── host        (string)
+│   ├── port        (string)
+│   ├── username    (string)
+│   └── password    (string)
+└── fileDetails (record)
+    ├── data        (string)
+    ├── filename    (string)
+    └── remoteDir   (string)
+```
+
+**MAPSET and MAPCOPY assignments within INPUT MAP:**
+
+| Target Field | Source / Literal Value | Notes |
+|---|---|---|
+| `ftpParams/host` | `123.10.34.66` | Hard-coded FTP server IP address |
+| `ftpParams/port` | `5555` | Hard-coded FTP port number |
+| `ftpParams/username` | `Administrator` | Hard-coded FTP username |
+| `ftpParams/password` | `hello` | Hard-coded FTP password — **security risk; see Section 9** |
+| `fileDetails/data` | MAPCOPY from `ShowItemMaster/ItemMaster/bServiceIndicator` | Maps the `bServiceIndicator` field value as the file content/data payload |
+| `fileDetails/filename` | `employee.txt` | Hard-coded output filename |
+| `fileDetails/remoteDir` | *(not set — no MAPSET found for this field)* | Remote directory is declared in the target structure but not assigned a value in the flow |
+
+---
+
+### 3.6 Step 3 — CATCH SEQUENCE
+
+**Type:** SEQUENCE (`EXIT-ON="FAILURE"`, `FORM="CATCH"`)
+
+**Purpose:** Handles any failure that propagates out of the TRY block. Retrieves the last error, stores it in the result document, and re-raises a structured failure.
+
+---
+
+### 3.7 Step 3a — INVOKE: `pub.flow:getLastError`
+
+**Service called:** `pub.flow:getLastError` (webMethods built-in)
+**Validate-In / Validate-Out:** `$none`
+
+**Purpose:** Retrieves the most recently thrown exception from the Integration Server runtime and places it in the pipeline as `lastError` (typed `pub.event:exceptionInfo`).
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Input Map | Empty | No inputs required |
+| Output Map — Source | `lastError` (pub.event:exceptionInfo) | Produced by `pub.flow:getLastError` |
+| Output Map — Target (delete) | `lastError` (pub.event:exceptionInfo) | MAPDELETE removes raw `lastError` from top-level pipeline |
+| Output Map — Target (copy) | `publishShowItemMasterResult/caughtErrors[0]` | MAPCOPY stores error into result record's `caughtErrors` array at index 0 |
+
+**Output MAP logic detail:**
+
+| Operation | From | To | Notes |
+|---|---|---|---|
+| MAPDELETE | `/lastError` (pub.event:exceptionInfo) | *(deleted)* | Removes the raw error variable from the pipeline after copying |
+| MAPCOPY | `/lastError` (pub.event:exceptionInfo) | `/publishShowItemMasterResult/caughtErrors[0]` (pub.event:exceptionInfo) | Stores exception detail in the result type's error array |
+
+---
+
+### 3.8 Step 3b — EXIT Node
+
+**Type:** EXIT
+
+**Purpose:** Re-raises the failure after error capture to ensure the calling system receives a failure response.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `FROM` | `$flow` | Exits the entire flow |
+| `SIGNAL` | `FAILURE` | Marks the service invocation as failed |
+| `FAILURE-MESSAGE` | `%publishShowItemMasterResult/caughtErrors[0]/error%` | Dynamic message resolved from the captured exception's `error` field |
+
+---
+
+# 4. Data Models
+
+## 4.1 `KS.ERP:ShowItemMaster`
+
+This is the top-level input document type for the service. It encapsulates the item master information received from the ERP source system. The nested `ItemMaster` record holds the detailed item data fields. Only the fields directly referenced in the flow are fully evidenced; the full document type definition resides in the KsErpCommon package.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `ShowItemMaster` | Record (root) | IData | Top-level wrapper document |
+| `ShowItemMaster/ItemMaster` | Record (recref → `KS.ERP:ItemMaster`) | IData | Nested item master detail record |
+| `ShowItemMaster/ItemMaster/bServiceIndicator` | String | String | Service indicator flag for the item master record. Used as the data payload written to the FTP file. Referenced directly in the MAPCOPY to `fileDetails/data`. |
+
+> **Note:** The `KS.ERP:ItemMaster` type (`rec_ref` field in the MAPCOPY path) is referenced within `ShowItemMaster`. Only `bServiceIndicator` is explicitly used by this flow. Additional fields within `KS.ERP:ItemMaster` are not evidenced in this flow definition.
+
+## 4.2 `KS.commons:resultType`
+
+This is the result/response envelope document type used to convey processing outcome. It is initialised at the start of the flow and populated with error details in the CATCH block.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `code` | String (integer content) | String | Numeric outcome code. `0` = success; `< 0` = transient error; `> 0` = permanent error. Initialised to `1`. |
+| `description` | String | String | Human-readable outcome description. Initialised to `"Initialized"`. Optional (`field_opt: true`). Nillable. |
+| `caughtErrors` | Array of recref → `pub.event:exceptionInfo` | IData[] | Array of caught exception objects. Populated in the CATCH block at index `[0]` with the last error from `pub.flow:getLastError`. |
+
+## 4.3 `pub.event:exceptionInfo`
+
+This is the webMethods platform built-in exception information document type, produced by `pub.flow:getLastError`. It is referenced in the CATCH block's output map.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `lastError` / root | Record (recref → `pub.event:exceptionInfo`) | IData | Root exception container produced by `pub.flow:getLastError`. |
+| `error` | String | String | The exception/error message string. Referenced in the EXIT node failure message: `%publishShowItemMasterResult/caughtErrors[0]/error%`. |
+
+> **Note:** The full `pub.event:exceptionInfo` schema includes additional standard fields (e.g., `errorType`, `b2bErrorCode`, etc.) defined by the webMethods platform. Only `error` is explicitly referenced in this flow.
+
+## 4.4 `Demo_CommonUtils.ftp:putFTPFiles` — Input Structure
+
+This is not a named document type but an inline record structure assembled by the INPUT map before invoking `putFTPFiles`.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `ftpParams` | Record | IData | FTP connection parameters container |
+| `ftpParams/host` | String | String | FTP server hostname or IP address. Set to `123.10.34.66`. |
+| `ftpParams/port` | String | String | FTP server port number. Set to `5555`. |
+| `ftpParams/username` | String | String | FTP authentication username. Set to `Administrator`. |
+| `ftpParams/password` | String | String | FTP authentication password. Set to `hello`. |
+| `fileDetails` | Record | IData | File transfer details container |
+| `fileDetails/data` | String | String | File content/payload. Mapped from `ShowItemMaster/ItemMaster/bServiceIndicator`. |
+| `fileDetails/filename` | String | String | Target filename on the FTP server. Set to `employee.txt`. |
+| `fileDetails/remoteDir` | String | String | Remote directory path on FTP server. Declared in target structure but not assigned a value in this flow. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `KS.ERP:isReachable`
+
+**Package:** KsErpCommon (namespace: `KS.ERP`)
+**Service Type:** Flow or Java service (type not specified in provided source files — inferred as a utility/health-check service within the KS.ERP namespace)
+
+**Purpose:** Performs a reachability or health-check test against a target system or resource to determine whether downstream processing should proceed.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Output | `isAvailable` | String | Enumerated: `true` / `false` |
+
+> **Note:** The `isAvailable` field is observed in the MAPSOURCE of the subsequent `putFTPFiles` INPUT map, strongly indicating it is produced by `isReachable`. No explicit input parameters are mapped to this service in the flow; input signature details are not available from the provided source files.
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Performs a connectivity or availability check against a configured target system or endpoint.
+- Outputs an `isAvailable` string flag (`"true"` or `"false"`) to the pipeline.
+- If reachability fails (service throws an exception), the TRY block catches the failure and the CATCH sequence executes.
+- The `isAvailable` output is visible in the pipeline during subsequent steps but is not directly used as a conditional branch criterion within the evidenced flow logic — its production implies implicit use by the calling convention or future extensibility.
+
+---
+
+## 5.2 `KS.commons:logPipelineinAudit`
+
+**Package:** KsErpCommon (namespace: `KS.commons`)
+**Service Type:** Flow or Java service — common utility service for audit logging
+
+**Purpose:** Captures the current state of the Integration Server pipeline and persists it to an audit log or store for traceability and diagnostic review.
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | *(full pipeline)* | IData | All current pipeline variables passed implicitly |
+| Output | *(none evidenced)* | — | No output parameters mapped from this service in the flow |
+
+> **Note:** No explicit INPUT or OUTPUT map is present for this invocation; the full pipeline is passed as-is to the audit service.
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Receives the current pipeline snapshot (which at this point includes `ShowItemMaster`, `publishShowItemMasterResult`, and `isAvailable`).
+- Writes pipeline content to an audit destination (database table, file, or IS audit log — specific mechanism not evidenced in provided source files).
+- Does not modify the pipeline state.
+- If logging fails, the TRY block propagates the failure to the CATCH sequence.
+
+---
+
+## 5.3 `Demo_CommonUtils.ftp:putFTPFiles`
+
+**Package:** Demo_CommonUtils (namespace: `Demo_CommonUtils.ftp`)
+**Service Type:** Flow or Java service — FTP file transfer utility
+
+**Purpose:** Connects to a remote FTP server using the provided connection parameters and transfers a file with the specified content, filename, and target directory.
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ftpParams` | Record (IData) | Inline structure — host, port, username, password |
+| Input | `ftpParams/host` | String | FTP server IP/hostname |
+| Input | `ftpParams/port` | String | FTP port number |
+| Input | `ftpParams/username` | String | Authentication username |
+| Input | `ftpParams/password` | String | Authentication password |
+| Input | `fileDetails` | Record (IData) | Inline structure — data, filename, remoteDir |
+| Input | `fileDetails/data` | String | File content payload |
+| Input | `fileDetails/filename` | String | Target filename |
+| Input | `fileDetails/remoteDir` | String | Remote directory path (not assigned in this flow) |
+| Output | *(none evidenced)* | — | No output parameters mapped from this service |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Establishes an FTP connection to the host/port specified in `ftpParams` using the provided credentials.
+- Writes the content of `fileDetails/data` as a file named `fileDetails/filename` to the remote directory specified by `fileDetails/remoteDir`.
+- In this flow, `fileDetails/remoteDir` is not assigned — the FTP service likely defaults to the root or home directory of the authenticated user.
+- The file content is the value of `ShowItemMaster/ItemMaster/bServiceIndicator`.
+- The target filename is hard-coded as `employee.txt`.
+- If the FTP transfer fails (connection refused, authentication error, write error, etc.), an exception is thrown and caught by the CATCH sequence.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:getLastError` | webMethods Integration Server built-in. Retrieves the most recently thrown exception from the runtime pipeline and returns it as a `pub.event:exceptionInfo` document in the `lastError` pipeline variable. Used in the CATCH block to capture error detail for structured error reporting. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `ShowItemMaster` | recref → `KS.ERP:ShowItemMaster` | **Created** — declared as container in Init MAP (MAPTARGET). **Read** — used as MAPSOURCE in `putFTPFiles` INPUT MAP. Specifically, `ShowItemMaster/ItemMaster/bServiceIndicator` is copied to `fileDetails/data`. | Init MAP (Step 1); putFTPFiles INPUT MAP (Step 2c) |
+| `publishShowItemMasterResult` | recref → `KS.commons:resultType` | **Created** — declared and initialised in Init MAP with `code=1`, `description="Initialized"`. **Modified** — `caughtErrors[0]` populated in CATCH OUTPUT MAP. **Read** — referenced in EXIT failure message. | Init MAP (Step 1); CATCH OUTPUT MAP (Step 3a); EXIT (Step 3b) |
+| `publishShowItemMasterResult/code` | String (integer) | **Created** — set to `1` via MAPSET in Init MAP. | Init MAP (Step 1) |
+| `publishShowItemMasterResult/description` | String | **Created** — set to `"Initialized"` via MAPSET in Init MAP. | Init MAP (Step 1) |
+| `publishShowItemMasterResult/caughtErrors[0]` | recref → `pub.event:exceptionInfo` | **Created** — populated via MAPCOPY from `lastError` in CATCH OUTPUT MAP. | CATCH OUTPUT MAP (Step 3a) |
+| `isAvailable` | String (`true`/`false`) | **Created** — produced by `KS.ERP:isReachable`. **Read** — visible in MAPSOURCE of `putFTPFiles` INPUT MAP (not mapped to a target, but present in pipeline). | isReachable INVOKE (Step 2a); putFTPFiles INPUT MAP MAPSOURCE (Step 2c) |
+| `ftpParams` | Record (IData) | **Created** — assembled by INPUT MAP of `putFTPFiles` INVOKE. Contains host, port, username, password literals. | putFTPFiles INPUT MAP (Step 2c) |
+| `ftpParams/host` | String | **Created** — set to `123.10.34.66` via MAPSET. | putFTPFiles INPUT MAP (Step 2c) |
+| `ftpParams/port` | String | **Created** — set to `5555` via MAPSET. | putFTPFiles INPUT MAP (Step 2c) |
+| `ftpParams/username` | String | **Created** — set to `Administrator` via MAPSET. | putFTPFiles INPUT MAP (Step 2c) |
+| `ftpParams/password` | String | **Created** — set to `hello` via MAPSET. | putFTPFiles INPUT MAP (Step 2c) |
+| `fileDetails` | Record (IData) | **Created** — assembled by INPUT MAP of `putFTPFiles` INVOKE. | putFTPFiles INPUT MAP (Step 2c) |
+| `fileDetails/data` | String | **Created** — MAPCOPY from `ShowItemMaster/ItemMaster/bServiceIndicator`. | putFTPFiles INPUT MAP (Step 2c) |
+| `fileDetails/filename` | String | **Created** — set to `employee.txt` via MAPSET. | putFTPFiles INPUT MAP (Step 2c) |
+| `fileDetails/remoteDir` | String | **Declared** — present in MAPTARGET structure but no MAPSET assigns a value. Remains null/empty. | putFTPFiles INPUT MAP (Step 2c) |
+| `lastError` | recref → `pub.event:exceptionInfo` | **Created** — produced by `pub.flow:getLastError` in CATCH block. **Deleted** — removed from pipeline via MAPDELETE. **Copied** — copied to `publishShowItemMasterResult/caughtErrors[0]` before deletion. | CATCH INVOKE getLastError OUTPUT MAP (Step 3a) |
+| `outputResults` | Record (IData, closed) | **Declared** — appears in the MAPTARGET of the CATCH OUTPUT MAP but is not assigned any value. Present as a structural placeholder. | CATCH OUTPUT MAP (Step 3a) |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 TRY/CATCH — General Processing Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any failure (exception or service error) thrown by `KS.ERP:isReachable`, `KS.commons:logPipelineinAudit`, or `Demo_CommonUtils.ftp:putFTPFiles` within the TRY SEQUENCE block |
+| Action | TRY SEQUENCE exits on failure; CATCH SEQUENCE (`FORM="CATCH"`) activates |
+| Service Called | `pub.flow:getLastError` — retrieves the last thrown exception from the IS runtime |
+| Error Capture | `lastError` (pub.event:exceptionInfo) is populated with exception details from the failed step |
+| Error Storage | MAPCOPY copies `lastError` into `publishShowItemMasterResult/caughtErrors[0]` (pub.event:exceptionInfo array element) |
+| Error Cleanup | MAPDELETE removes the raw `lastError` variable from the top-level pipeline after the copy |
+| Result | The `publishShowItemMasterResult/caughtErrors[0]` record holds the full exception detail for downstream use |
+
+## 8.2 Structured Re-raise — EXIT on Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Immediately after error capture in the CATCH block |
+| Action | EXIT node signals `FAILURE` on `$flow` (the entire flow service) |
+| Failure Message | Dynamic — resolved from `%publishShowItemMasterResult/caughtErrors[0]/error%` at runtime |
+| Result/Outcome | The calling system (`ManExternalProcessingConsumer.service:_post`) receives a service failure response. The error message returned is the `.error` field of the caught exception, providing the caller with a meaningful error description. |
+| Propagation | The failure propagates up the call stack to the HTTP REST consumer; the response will reflect the failure status. |
+
+## 8.3 Audit-Only Error Logging (Node-Level Setting)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any error/exception during flow execution (node-level audit setting) |
+| Action | IS audit subsystem logs the error event |
+| Configuration Source | `auditsettings/onError = true` in `node.ndf` |
+| Result/Outcome | An audit record is written to the IS audit log when an error occurs, even with overall `audit_level: off`. This provides minimal error traceability at the platform level independent of the flow's CATCH logic. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 FTP Server Host
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ftpParams/host` | String — FTP server IP address or hostname | Currently hard-coded in flow as `123.10.34.66`. Must be updated for each environment (dev/test/prod). Recommend externalising to a configuration alias or IS global variable. |
+| Environment | Must be network-reachable from the Integration Server host | Firewall rules must permit outbound TCP connections on the configured port. |
+
+## 9.2 FTP Server Port
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ftpParams/port` | String — TCP port number | Currently hard-coded as `5555`. Standard FTP port is `21`; this is a non-standard port. Confirm with the FTP server administrator. Must be updated per environment. |
+
+## 9.3 FTP Credentials
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ftpParams/username` | String — FTP authentication username | Currently hard-coded as `Administrator`. **Security Risk:** Credentials must not be stored in plain text within flow literals in production. Recommend migrating to IS password store, extended settings, or an encrypted configuration alias. |
+| `ftpParams/password` | String — FTP authentication password | Currently hard-coded as `hello`. **Critical Security Risk:** This is a plain-text password in a flow MAP literal. Must be replaced with a secure credential retrieval mechanism before production deployment. |
+
+## 9.4 FTP File Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `fileDetails/filename` | String — output filename on FTP server | Currently hard-coded as `employee.txt`. Consider whether this should be dynamic (e.g., timestamped or item-specific) for uniqueness and traceability. |
+| `fileDetails/remoteDir` | String — remote directory path on FTP server | Declared in the flow target structure but **not assigned a value**. The `putFTPFiles` service will use a default directory (likely the FTP user's home directory). This must be explicitly configured for production use. |
+
+## 9.5 Expected Input Payload Format
+
+The service accepts a `ShowItemMaster` document conforming to `KS.ERP:ShowItemMaster`. A representative JSON input payload (as would be received via HTTP POST) is shown below:
+
+```json
+{
+  "ShowItemMaster": {
+    "ItemMaster": {
+      "bServiceIndicator": "Y"
+    }
+  }
+}
+```
+
+> The value of `bServiceIndicator` becomes the content of the file written to the FTP server (`fileDetails/data`). Ensure this field is populated by the caller, as it is the only data field explicitly transferred to the FTP target.
+
+## 9.6 `KS.ERP:isReachable` — Target Endpoint Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Target endpoint / alias | Must be configured within the `isReachable` service implementation | The connectivity target checked by `isReachable` is not configurable from this flow — it is encapsulated within `KS.ERP:isReachable`. Review and configure the target endpoint within the KsErpCommon package before deployment. |
+
+## 9.7 HTTP Listener Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT (plus TRACE, HEAD, OPTIONS) | All listed methods are permitted by the `allowedHTTPMethods` configuration. Review and restrict to only required methods (e.g., POST only) in production for security hardening. |
+| Endpoint URI | Must be registered in IS as a REST resource or direct service invocation URL | The `originURI` is null in `node.ndf` — no explicit REST resource descriptor is linked. The service is invoked directly via IS HTTP listener at `http(s)://<IS_HOST>:<PORT>/invoke/KS.ERP.services/receiveKsErpItemMasterMessaging`. |
+| Authentication | Standard IS HTTP listener security applies | Ensure appropriate IS ACL, port security, and authentication are configured for the HTTP listener exposing this service. |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create a REST endpoint** that accepts HTTP requests (at minimum POST; review whether DELETE/GET/PATCH/PUT are genuinely required) and maps the request body to the `ShowItemMaster` input structure.
+2. **Initialise a result/response object** at the start of processing with a status code of `1` and description `"Initialized"` to track processing outcome throughout the flow.
+3. **Implement a reachability/health-check step** (equivalent to `isReachable`) that verifies the target FTP server or dependent infrastructure is available before proceeding. Surface the result as an `isAvailable` boolean/string flag in the processing context.
+4. **Implement an audit logging step** (equivalent to `logPipelineinAudit`) that captures the current processing state — including input data and intermediate variables — and writes them to a persistent audit store for traceability.
+5. **Extract the file content payload** from the input document: specifically, read `ShowItemMaster → ItemMaster → bServiceIndicator` and use this value as the body of the file to be transferred.
+6. **Assemble FTP connection parameters** — host, port, username, password — from secure configuration (not hard-coded literals). Read from environment-specific configuration store or secrets management system.
+7. **Implement FTP file transfer logic** that connects to the configured FTP server and uploads a file named `employee.txt` (or a configurable name) containing the extracted payload to the configured remote directory.
+8. **Implement TRY/CATCH error handling**: wrap steps 3–7 in an error boundary. On any failure, capture the exception detail, store it in the result object's error array, and return a structured failure response to the caller with the error message.
+9. **Return the processing result** to the calling system. Although the current signature declares no formal output, ensure that HTTP failure responses include meaningful error messages derived from the caught exception.
+10. **Externalise all hard-coded configuration** (FTP host `123.10.34.66`, port `5555`, credentials `Administrator`/`hello`, filename `employee.txt`) to environment-specific configuration files, secrets vaults, or environment variables.
+11. **Implement platform-level audit-on-error logging** equivalent to the `auditsettings/onError=true` node setting.
+
+## 10.2 Key Business Rules
+
+- **Input document required:** The `ShowItemMaster` document (conforming to `KS.ERP:ShowItemMaster`) must be present in the inbound request. The nested `ItemMaster/bServiceIndicator` field is the primary data value transferred downstream.
+- **Reachability-first pattern:** The target system availability check (`isReachable`) must be performed and succeed before any data processing or file transfer is attempted.
+- **Audit before action:** Pipeline state must be logged (`logPipelineinAudit`) before the FTP transfer occurs, ensuring a pre-transfer audit record exists even if the transfer subsequently fails.
+- **Single file per invocation:** Each service invocation transfers exactly one file to the FTP server. The file content is a single field value (`bServiceIndicator`); no iteration or batch logic is present.
+- **Hard-coded filename:** The output file is named `employee.txt` in the current implementation. This naming convention must be preserved or deliberately updated during migration, with stakeholder sign-off.
+- **Remote directory not assigned:** The `remoteDir` field is structurally present but not populated. The FTP service will deposit files in a default location. An explicit `remoteDir` value should be defined during migration.
+- **Result code semantics:** `0` = success, `< 0` = transient error, `> 0` = permanent error. The initial code of `1` is a placeholder; the flow does not update the result code to `0` on success — only the CATCH block updates the result (with error detail). Successful completion leaves the result code at `1` with description `"Initialized"`.
+- **Error re-raise is mandatory:** Any failure must be propagated back to the caller via a structured exception; silent failure suppression is not implemented and must not be introduced during migration.
+- **Stateless execution:** Each invocation is independent; no session state or instance state is maintained between calls.
+- **Credentials must not be plain-text:** The current implementation contains plain-text FTP credentials in flow literals (`username=Administrator`, `password=hello`). This must be remediated in any migration or rebuild.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `receiveKsErpItemMasterMessaging` | KsErpItemMasterMessagingSub | Top-level flow service — primary integration entry point |
+| `KS.ERP:ShowItemMaster` | KsErpCommon | Document type (recref) — primary input document |
+| `KS.ERP:ItemMaster` | KsErpCommon | Document type (recref) — nested within ShowItemMaster |
+| `KS.ERP:isReachable` | KsErpCommon | Flow/Java service — reachability health check |
+| `KS.commons:logPipelineinAudit` | KsErpCommon | Flow/Java service — pipeline audit logging utility |
+| `KS.commons:resultType` | KsErpCommon | Document type (recref) — result/response envelope |
+| `Demo_CommonUtils.ftp:putFTPFiles` | Demo_CommonUtils | Flow/Java service — FTP file transfer utility |
+| `pub.flow:getLastError` | WmPublic (webMethods built-in) | Built-in service — retrieves last thrown exception |
+| `pub.event:exceptionInfo` | WmPublic (webMethods built-in) | Document type — standard exception information structure |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete message flow for a successful invocation of `receiveKsErpItemMasterMessaging`, followed by the error path for a failed invocation. Participants are: the external HTTP caller (`ManExternalProcessingConsumer`), the top-level flow service (`receiveKsErpItemMasterMessaging`), the reachability service (`isReachable`), the audit logging service (`logPipelineinAudit`), the FTP transfer service (`putFTPFiles`), the FTP server (external system), the IS error service (`getLastError`), and the IS audit subsystem.
+
+```
+ManExternal          receiveKsErpItem        KS.ERP:          KS.commons:      Demo_CommonUtils.    FTP          pub.flow:
+ProcessingConsumer   MasterMessaging         isReachable      logPipeline      ftp:putFTPFiles      Server       getLastError
+      |                     |                    |            inAudit               |                 |               |
+      |--HTTP POST---------->|                    |                |                |                 |               |
+      |  {ShowItemMaster}    |                    |                |                |                 |               |
+      |                     |                    |                |                |                 |               |
+      |                     |--[Init MAP]-------->|                |                |                 |               |
+      |                     | code=1, desc=Init   |                |                |                 |               |
+      |                     |                    |                |                |                 |               |
+      |                     |==TRY SEQUENCE=====>|                |                |                 |               |
+      |                     |                    |                |                |                 |               |
+      |                     |--invoke----------->|                |                |                 |               |
+      |                     |  isReachable()      |                |                |                 |               |
+      |                     |<--isAvailable=true--|                |                |                 |               |
+      |                     |                    |                |                |                 |               |
+      |                     |--invoke------------------------>|                |                 |               |
+      |                     |  logPipelineinAudit()           |                |                 |               |
+      |                     |<-------------------------------OK              |                 |               |
+      |                     |                    |                |                |                 |               |
+      |                     |--[INPUT MAP: assemble ftpParams + fileDetails]->|                 |               |
+      |                     |  host=123.10.34.66, port=5555                   |                 |               |
+      |                     |  username=Administrator, password=hello         |                 |               |
+      |                     |  data=bServiceIndicator, filename=employee.txt  |                 |               |
+      |                     |                                                 |                 |               |
+      |                     |--invoke---------------------------------------->|                 |               |
+      |                     |  putFTPFiles(ftpParams, fileDetails)            |                 |               |
+      |                     |                                                 |--FTP connect--->|               |
+      |                     |                                                 |--PUT employee.txt|              |
+      |                     |                                                 |<--ACK-----------|               |
+      |                     |<--success--------------------------------------|                 |               |
+      |                     |                                                 |                 |               |
+      |<--HTTP 200 OK--------|                                                 |                 |               |
+      |                     |                                                 |                 |               |
+      .  (ERROR PATH BELOW) .                    .                .           .                 .               .
+      |                     |                    |                |           |                 |               |
+      |--HTTP POST---------->|                    |                |           |                 |               |
+      |  {ShowItemMaster}    |                    |                |           |                 |               |
+      |                     |--[Init MAP]-------->|                |           |                 |               |
+      |                     |==TRY SEQUENCE=====>|                |           |                 |               |
+      |                     |--invoke----------->|                |           |                 |               |
+      |                     |<--EXCEPTION (e.g., host unreachable)|           |                 |               |
+      |                     |                                                 |                 |               |
+      |                     |==CATCH SEQUENCE============================>    |                 |               |
+      |                     |                                                                   |               |
+      |                     |--invoke------------------------------------------------->|               |
+      |                     |  getLastError()                                          |               |
+      |                     |<--lastError (exceptionInfo)----------------------->|               |
+      |                     |                                                    |               |
+      |                     |--[OUTPUT MAP: copy lastError-->caughtErrors[0],    |               |
+      |                     |              MAPDELETE lastError]                  |               |
+      |                     |                                                    |               |
+      |                     |--EXIT FAILURE                                      |               |
+      |                     |  msg=%caughtErrors[0]/error%                       |               |
+      |                     |                                                    |               |
+      |<--HTTP 500 / Error---|                                                   |               |
+      |  {error message}     |                                                   |               |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The complete nested structure of the `receiveKsErpItemMasterMessaging` flow service, as derived directly from `flow.xml`, is represented below. Indentation reflects nesting depth; annotations describe the role of each node.
+
+```
+FLOW [VERSION=3.1, CLEANUP=true]
+│
+├── MAP (STANDALONE) — "Init"
+│   ├── MAPTARGET
+│   │   ├── xml/ShowItemMaster         [recref → KS.ERP:ShowItemMaster]       (declare)
+│   │   └── xml/publishShowItemMasterResult [recref → KS.commons:resultType] (declare)
+│   ├── MAPSOURCE  (empty)
+│   ├── MAPSET → publishShowItemMasterResult/code        = "1"
+│   └── MAPSET → publishShowItemMasterResult/description = "Initialized"
+│
+├── SEQUENCE [EXIT-ON=FAILURE, FORM=TRY]   ← Main processing block
+│   │
+│   ├── INVOKE  KS.ERP:isReachable
+│   │   ├── VALIDATE-IN:  $none
+│   │   └── VALIDATE-OUT: $none
+│   │         (no INPUT/OUTPUT maps)
+│   │         Output: isAvailable (string: true/false) → pipeline
+│   │
+│   ├── INVOKE  KS.commons:logPipelineinAudit
+│   │   ├── VALIDATE-IN:  $none
+│   │   └── VALIDATE-OUT: $none
+│   │         (no INPUT/OUTPUT maps — full pipeline passed implicitly)
+│   │
+│   └── INVOKE  Demo_CommonUtils.ftp:putFTPFiles
+│       ├── VALIDATE-IN:  $none
+│       ├── VALIDATE-OUT: $none
+│       └── MAP (INPUT)
+│           ├── MAPTARGET
+│           │   ├── ftpParams (record)
+│           │   │   ├── host      (string)
+│           │   │   ├── port      (string)
+│           │   │   ├── username  (string)
+│           │   │   └── password  (string)
+│           │   └── fileDetails (record)
+│           │       ├── data      (string)
+│           │       ├── filename  (string)
+│           │       └── remoteDir (string)
+│           ├── MAPSOURCE
+│           │   ├── ShowItemMaster           [recref → KS.ERP:ShowItemMaster]
+│           │   ├── publishShowItemMasterResult [recref → KS.commons:resultType]
+│           │   └── isAvailable              (string: true/false)
+│           ├── MAPSET → ftpParams/host     = "123.10.34.66"
+│           ├── MAPSET → ftpParams/port     = "5555"
+│           ├── MAPSET → ftpParams/username = "Administrator"
+│           ├── MAPSET → ftpParams/password = "hello"
+│           ├── MAPCOPY ShowItemMaster/ItemMaster/bServiceIndicator
+│           │          → fileDetails/data
+│           └── MAPSET → fileDetails/filename = "employee.txt"
+│               (fileDetails/remoteDir — NOT ASSIGNED)
+│
+└── SEQUENCE [EXIT-ON=FAILURE, FORM=CATCH]   ← Error handling block
+    │
+    ├── INVOKE  pub.flow:getLastError
+    │   ├── VALIDATE-IN:  $none
+    │   ├── VALIDATE-OUT: $none
+    │   ├── MAP (INPUT)   (empty)
+    │   └── MAP (OUTPUT)
+    │       ├── MAPTARGET
+    │       │   ├── ftpParams                 (record — present in scope)
+    │       │   ├── fileDetails               (record — present in scope)
+    │       │   ├── ShowItemMaster            [recref → KS.ERP:ShowItemMaster]
+    │       │   ├── publishShowItemMasterResult [recref → KS.commons:resultType]
+    │       │   ├── isAvailable               (string)
+    │       │   ├── outputResults             (record, closed)
+    │       │   └── lastError                 [recref → pub.event:exceptionInfo]
+    │       ├── MAPSOURCE
+    │       │   └── lastError                 [recref → pub.event:exceptionInfo]
+    │       ├── MAPDELETE → /lastError        (remove raw error from pipeline)
+    │       └── MAPCOPY   /lastError
+    │                  → /publishShowItemMasterResult/caughtErrors[0]
+    │
+    └── EXIT [FROM=$flow, SIGNAL=FAILURE]
+            FAILURE-MESSAGE = "%publishShowItemMasterResult/caughtErrors[0]/error%"
+```
+
+---
+
+*— End of Design Document —*

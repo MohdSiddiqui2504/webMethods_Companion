@@ -1,0 +1,541 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManPhotoManagementSystem.service.PhotoNotify:_get`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00009 |
+| Source Package | ManPhotoManagementSystem |
+| Source Service | _get |
+| Source System | webMethods IS |
+| FQN (Top-Level Service) | ManPhotoManagementSystem.service.PhotoNotify:_get |
+| Protocol(s) | HTTP REST (inbound GET); webMethods Broker (outbound) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | GET |
+| Internal Call Chain | _get → processNotification |
+| End-to-End Flow Description | The `_get` service is the top-level entry point. This API is provided to retrieve photo notification from SAP. |
+| Target / End Service | ManPhotoManagementSystem.service.PhotoNotify:_get |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManPhotoManagementSystem |
+| Audit Level | (not configured) |
+| Retry Max | (not configured) |
+| Circuit Breaker | (not configured) |
+| Developer | Sowmya |
+| Development Date | 03/06/2022 |
+| Developer Comments | This get service fetches photo notification data from SAP. |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+The `ManPhotoManagementSystem.service.PhotoNotify:_get` service is the externally-facing HTTP REST entry point for retrieving photo notification data from SAP. It forms part of the **ManPhotoManagementSystem** package, which manages material photo metadata within the enterprise integration landscape.
+
+When a consumer system submits an HTTP GET request carrying a `materialNumber` query parameter, this service accepts the inbound request, passes control to the internal processing service `ManPhotoManagementSystem.process:processNotification`, which is responsible for constructing and executing the SAP interaction, retrieving photo notification details associated with the given material.
+
+The integration sits between a downstream consumer (the HTTP caller — likely a front-end or operational application) and SAP as the system of record for photo metadata. The outbound leg from webMethods to SAP uses the **webMethods Broker** as the messaging transport, indicating that the SAP-side processing may be event-driven or broker-mediated rather than a direct synchronous RFC/BAPI call.
+
+The integration pattern is **Request-Response**: the caller synchronously waits for the result, and the response carries photo notification details sourced from SAP material master and related photo URL data structures.
+
+The supporting document models defined within the package (`getNotification`, `getPhotoURLRequest`, `getPhotoURLResponse`, `barcodeDetailsRequest`, `barcodeDetailsResponse`) indicate the broader data landscape used across the package for photo URL retrieval, barcode lookups, and notification publishing, all centred around the `materialNumber` as the primary key.
+
+## 1.2 Service Description from Source
+
+The following text is reproduced verbatim from the `node.ndf` comment field of the `_get` service:
+
+> ```
+> *** This API is provided to retrieve photo notification from SAP.
+>
+> Developer   Date                Comments
+>
+> Sowmya      03/06/2022      This get service fetches photo notification data from SAP.
+> ```
+
+## 1.3 High-Level Flow Summary
+
+1. **Inbound HTTP GET Request** — An external consumer invokes the REST endpoint mapped to `ManPhotoManagementSystem.service.PhotoNotify:_get`, supplying a `materialNumber` string query parameter.
+2. **Entry Point Execution** — The `_get` flow service begins execution. The input pipeline contains the `materialNumber` string value received from the HTTP query string.
+3. **Delegate to Process Service** — The single INVOKE step within `_get` calls `ManPhotoManagementSystem.process:processNotification` with no explicit input/output validation, passing the current pipeline state.
+4. **Process Notification Logic** — `processNotification` performs the core business logic: constructing the SAP request, interacting with SAP (via webMethods Broker), and retrieving photo notification data.
+5. **Response Assembly** — The response pipeline (populated by `processNotification`) is returned upstream through `_get` to the HTTP caller.
+6. **HTTP Response Returned** — The webMethods IS REST framework serialises the output pipeline into the HTTP response body and returns it to the consumer.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+The following input parameter is defined on the `_get` service signature (`sig_in`) as documented in `node.ndf`:
+
+| Parameter | Type | Dimension | Required | Description |
+|---|---|---|---|---|
+| `materialNumber` | String | Scalar (0) | Optional (nillable=true) | The SAP material number for which photo notification data is to be retrieved. Supplied as an HTTP GET query parameter. |
+
+## 2.2 Output Parameters
+
+The `sig_out` section of the `_get` service `node.ndf` defines an empty output record. No explicit output parameters are declared at the top-level service signature.
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(None defined)* | — | No output parameters are explicitly declared in the `_get` service signature. Output is determined by the pipeline state returned from `processNotification`. |
+
+> **Note:** The absence of a declared output signature does not mean there is no response. The pipeline variables populated by `processNotification` will flow back through the pipeline and be serialised by the IS REST dispatcher as the HTTP response. Actual response content is governed by the downstream `processNotification` service.
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (svc_type=flow, svc_subtype=default) |
+| Signature Type | java 3.5 |
+| Stateless | Yes |
+| Audit Level | Off (audit_level=off; auditoption=0) |
+| Audit on Error | true (onError=true) |
+| Audit on Start Execution | false |
+| Audit on Stop Execution | false |
+| Retry Max | 0 |
+| Retry Interval | 0 ms |
+| Circuit Breaker | Not configured |
+| HTTP Methods | GET |
+| Caching | No |
+| Prefetch | No |
+| Cache TTL | 15 (seconds — inactive as caching is off) |
+| Pipeline Cleanup | true (CLEANUP="true" in flow.xml) |
+| Input Validation | None (svc_in_validator_options=none) |
+| Output Validation | None (svc_out_validator_options=none) |
+| ACL Check (Internal) | No |
+| System Service | No |
+| Is Public | false |
+| iContext Policy | $null |
+| URL Alias | (not configured) |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `_get` service is implemented as a minimal delegation flow. The `flow.xml` defines a single-step flat FLOW with `CLEANUP="true"`, meaning that the pipeline is subject to IS-standard cleanup processing after execution. There are no SEQUENCE blocks, BRANCH constructs, REPEAT loops, TRY/CATCH error-handling blocks, MAP steps, or EXIT conditions defined within the `_get` flow itself. The entire business logic is encapsulated within the invoked `processNotification` service.
+
+The flow receives the HTTP-deserialized pipeline (containing `materialNumber`), immediately delegates to `processNotification`, and relies on that service to enrich or transform the pipeline before returning the response.
+
+---
+
+### 3.1 Step 1 — INVOKE: processNotification
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Step Type | INVOKE | Single invocation step |
+| Service Called | `ManPhotoManagementSystem.process:processNotification` | Internal process service within the same package |
+| Inline Comment | `--get Photo Notification--` | Defined as COMMENT within the INVOKE element in flow.xml |
+| VALIDATE-IN | `$none` | No input validation applied at this step |
+| VALIDATE-OUT | `$none` | No output validation applied at this step |
+| TIMEOUT | (empty string) | No step-level timeout is set; IS default applies |
+| Input Mapping | Implicit — full pipeline passed | No explicit MAP step precedes this INVOKE; the pipeline as-is (including `materialNumber`) is passed |
+| Output Captured | Implicit — full pipeline returned | All variables set by `processNotification` are available post-invocation |
+| Business Logic | Delegates photo notification retrieval from SAP | All SAP communication, data transformation, and response construction occur inside `processNotification` |
+
+> **Pipeline at this step:** The `materialNumber` string variable (populated from the HTTP GET query parameter) is present in the pipeline and is available for use within `processNotification`.
+
+---
+
+# 4. Data Models
+
+The following document types are defined within the `ManPhotoManagementSystem` package. They represent the full data schema landscape for this integration, covering notification triggering, photo URL retrieval, and barcode operations.
+
+---
+
+## 4.1 ManPhotoManagementSystem.document:getNotification
+
+This document is a webMethods Broker publishable document type (IS Document Type backed by a Broker event). It carries the photo notification payload published to the Broker, and is referenced by the `_env` envelope field, confirming its use as a published/subscribed message. Storage type is **guaranteed**, and client-side validation is **enabled**.
+
+**Broker Event Type Name:** `wm::is::ManPhotoManagementSystem::document::getNotification`
+**Time To Live:** 0 (unlimited)
+**Storage Type:** guaranteed
+**Client Validation:** true
+
+| Field Name | Type | Java Type | Dimension | Optional | Description |
+|---|---|---|---|---|---|
+| `materialNumber` | String | `java.lang.String` | Scalar | No (nillable=true) | The SAP material number for which the notification is generated. Primary key field in the notification event. |
+| `_env` | Record (recref) | `pub.publish:envelope` | Scalar | Yes (field_opt=true) | Standard webMethods Broker envelope record. Auto-populated by the Broker infrastructure at publish time; contains routing, correlation, and delivery metadata. |
+
+---
+
+## 4.2 ManPhotoManagementSystem.document:barcodeDetailsRequest
+
+This document type represents the request structure for a barcode details lookup operation. It carries both a material number and a barcode value, indicating it is used in scenarios where a physical barcode must be resolved against SAP material master data.
+
+| Field Name | Type | Java Type | Dimension | Optional | Description |
+|---|---|---|---|---|---|
+| `materialNumber` | String | `java.lang.String` | Scalar | No (nillable=true) | The SAP material number associated with the barcode lookup request. |
+| `barCode` | String | `java.lang.String` | Scalar | No (nillable=true) | The physical or digital barcode value to be resolved or validated against SAP data. |
+
+---
+
+## 4.3 ManPhotoManagementSystem.document:getPhotoURLRequest
+
+This document type represents the inbound request structure used when querying SAP for photo URLs associated with one or more materials. The `I_MATERIALS` field mirrors SAP RFC/BAPI table parameter naming conventions, indicating direct SAP integration via RFC-style invocation.
+
+| Field Name | Type | Java Type | Dimension | Optional | Description |
+|---|---|---|---|---|---|
+| `I_MATERIALS` | Record (array) | `IData[]` | Array (dim=1) | No (nillable=true) | Input table parameter. List of material entries to query for photo URLs. Maps to a SAP RFC import table parameter. |
+| `I_MATERIALS[n].MATNR` | String | `java.lang.String` | Scalar (within array) | No (nillable=true) | SAP material number field within each array entry. Corresponds to the SAP field `MATNR` (Material Number, 18-char). |
+
+---
+
+## 4.4 ManPhotoManagementSystem.document:getPhotoURLResponse
+
+This document type represents the response structure returned from SAP when photo URL data is retrieved. It contains two output tables: a count of photos per material and the detailed URL records for each photo. Field names follow SAP RFC/BAPI output table naming conventions.
+
+| Field Name | Type | Java Type | Dimension | Optional | Description |
+|---|---|---|---|---|---|
+| `O_PHOTO_COUNTS` | Record (array) | `IData[]` | Array (dim=1) | Yes (field_opt=true) | Output table: photo count summary per material. Optional — may be absent if no photos exist. |
+| `O_PHOTO_COUNTS[n].MATNR` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP material number for the count entry. |
+| `O_PHOTO_COUNTS[n].PHOTO_COUNT` | Object | `java.lang.Integer` | Scalar | No (nillable=true) | Total number of photos associated with the material. Integer type. |
+| `O_PHOTO_URLS` | Record (array) | `IData[]` | Array (dim=1) | Yes (field_opt=true) | Output table: detailed photo URL records per material. Optional — may be absent if no photos exist. |
+| `O_PHOTO_URLS[n].MATERIAL` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP material number for the photo URL entry. |
+| `O_PHOTO_URLS[n].PHOTO_SEQ` | Object | `java.lang.Integer` | Scalar | No (nillable=true) | Sequence number of the photo within the material's photo set. Integer type. |
+| `O_PHOTO_URLS[n].PHOTO_PURPOSE` | String | `java.lang.String` | Scalar | No (nillable=true) | Designates the intended use or purpose of the photo (e.g., main, thumbnail, detail). |
+| `O_PHOTO_URLS[n].PHOTO_TYPE` | String | `java.lang.String` | Scalar | No (nillable=true) | The media or file type of the photo (e.g., JPEG, PNG). |
+| `O_PHOTO_URLS[n].PHOTO_URL` | String | `java.lang.String` | Scalar | No (nillable=true) | The full URL string pointing to the photo asset. |
+| `O_PHOTO_URLS[n].ERDAT` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP creation date (ERDAT — Entered date). Format: YYYYMMDD. |
+| `O_PHOTO_URLS[n].ERZET` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP creation time (ERZET — Entry time). Format: HHMMSS. |
+| `O_PHOTO_URLS[n].AEDAT` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP last changed date (AEDAT — Changed on date). Format: YYYYMMDD. |
+| `O_PHOTO_URLS[n].AEZEIT` | String | `java.lang.String` | Scalar | No (nillable=true) | SAP last changed time (AEZEIT — Changed at time). Format: HHMMSS. |
+
+---
+
+## 4.5 ManPhotoManagementSystem.document:barcodeDetailsResponse
+
+This document type represents the response structure returned from a barcode details lookup. It carries application identifier, barcode, and resolved material number, suggesting a cross-reference resolution use case (barcode → material number).
+
+| Field Name | Type | Java Type | Dimension | Optional | Description |
+|---|---|---|---|---|---|
+| `appID` | String | `java.lang.String` | Scalar | Yes (field_opt=true) | Application identifier — identifies the consuming or originating application. |
+| `barcode` | String | `java.lang.String` | Scalar | Yes (field_opt=true) | The resolved barcode value returned from the lookup. |
+| `materialNumber` | String | `java.lang.String` | Scalar | Yes (field_opt=true) | The SAP material number resolved from the barcode. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 ManPhotoManagementSystem.process:processNotification
+
+**Package:** ManPhotoManagementSystem
+**Namespace:** `ManPhotoManagementSystem.process`
+**Service Type:** Flow (inferred from package structure and naming convention; the `process` namespace indicates a processing/orchestration layer)
+**Role in Chain:** This is the sole delegate called by `_get`. It performs all substantive processing for the photo notification retrieval use case.
+
+> **Important Note:** The full `node.ndf` and `flow.xml` for `processNotification` are not included in the provided source files. The information below is derived strictly from the call context established in `_get/flow.xml`, the document models defined in the package, and the integration register metadata. No internal implementation details are invented beyond what can be directly inferred.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Notes |
+|---|---|---|---|
+| Input | `materialNumber` | String | Passed implicitly via pipeline from `_get`; corresponds to the HTTP GET query parameter |
+| Output | (undeclared at `_get` level) | — | Populated pipeline variables returned to `_get` and subsequently to the HTTP caller |
+
+> The precise declared input/output signature of `processNotification` is not available in the provided source. The pipeline variable `materialNumber` is present at invocation time based on the `_get` input signature.
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+Based on the integration register metadata, document model definitions, and Broker configuration observed in the package, the following behaviour is inferred for `processNotification`:
+
+- **Receives** the `materialNumber` pipeline variable from the calling `_get` service.
+- **Constructs** a photo notification request, likely mapping `materialNumber` to the `getNotification` Broker document type (`ManPhotoManagementSystem.document:getNotification`).
+- **Publishes** the `getNotification` document to the webMethods Broker using `pub.publish:publish` or an equivalent publishing service, triggering the outbound Broker event (`wm::is::ManPhotoManagementSystem::document::getNotification`) with guaranteed storage.
+- **Optionally invokes** SAP via RFC/BAPI using the `getPhotoURLRequest` document structure (supplying `I_MATERIALS[].MATNR`) to retrieve photo URL data from SAP, receiving a `getPhotoURLResponse` containing `O_PHOTO_COUNTS` and `O_PHOTO_URLS` tables.
+- **Populates** the pipeline with the response data for return to the HTTP caller.
+- **Error handling** (if present) is not visible from the available source; see Section 8 for known configuration.
+
+---
+
+# 6. Built-in System Services Used
+
+The following built-in webMethods services are implicated in this integration based on the document model definitions and Broker infrastructure references observed in the package:
+
+| Service | Description |
+|---|---|
+| `pub.publish:publish` | Standard webMethods IS built-in service for publishing an IS Document (Broker document) to the webMethods Broker. Used to send the `getNotification` event to the Broker with guaranteed delivery. |
+| `pub.publish:envelope` | The standard Broker message envelope record type, referenced as `_env` recref in the `getNotification` document. Contains routing, TTL, correlation ID, and delivery metadata automatically populated by the IS Broker infrastructure at publish time. |
+
+> **Note:** No `pub.*` or `wm.*` services are explicitly invoked within the `_get/flow.xml` (which contains only a single INVOKE to `processNotification`). The above built-ins are referenced structurally via the Broker document model (`pub.publish:envelope`) and are expected to be used within `processNotification`. No other built-in services can be confirmed from the provided source files without the `processNotification` flow definition.
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle Event | Step | Notes |
+|---|---|---|---|---|
+| `materialNumber` | String | **Created** | HTTP Request Deserialization (pre-flow) | Populated by the IS REST dispatcher from the HTTP GET query string parameter before `_get` executes. |
+| `materialNumber` | String | **Read** | Step 3.1 — INVOKE processNotification | Available in pipeline at time of invocation; consumed by `processNotification`. |
+| `materialNumber` | String | **Potentially Modified/Retained** | Inside processNotification | May be retained, mapped, or transformed internally within `processNotification`; exact behaviour not available from source. |
+| `_env` | Record (pub.publish:envelope) | **Created** | Inside processNotification (Broker publish) | Auto-populated by Broker infrastructure when `getNotification` document is published; not explicitly set by flow logic. |
+| *(Response variables)* | Various | **Created** | Inside processNotification | Pipeline variables representing the photo notification response (potentially including `getPhotoURLResponse` fields: `O_PHOTO_COUNTS`, `O_PHOTO_URLS`) are created within `processNotification` and returned to `_get`. |
+| *(Pipeline)* | Pipeline | **Cleaned Up** | Post-flow (CLEANUP="true") | IS performs standard pipeline cleanup after `_get` execution completes, removing transient variables per IS pipeline cleanup rules. |
+
+---
+
+# 8. Error Handling Strategy
+
+The `_get` service itself contains **no explicit error-handling constructs** (no TRY/CATCH blocks, no EXIT steps, no BRANCH on error conditions) within its `flow.xml`. Error handling at this level is limited to the IS runtime defaults and the audit-on-error configuration.
+
+## 8.1 Audit on Error
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled service exception or runtime error occurring during execution of `_get` or its call chain |
+| Action | IS runtime logs the error to the audit subsystem |
+| Configuration Source | `auditsettings.onError = true` in `_get/node.ndf` |
+| Audit Level | Off for normal execution; error-only auditing active |
+| Service Called | IS internal audit framework (not a user-defined service) |
+| Result / Outcome | Error event is recorded in the IS audit log. No retry is attempted (retry_max=0). The exception propagates to the HTTP caller as an IS error response. |
+
+## 8.2 No Retry Mechanism
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any transient failure in `processNotification` or downstream SAP/Broker interaction |
+| Action | No retry is performed |
+| Configuration Source | `retry_max=0`, `retry_interval=0` in `_get/node.ndf` |
+| Service Called | N/A |
+| Result / Outcome | The call fails immediately on first error. There is no retry loop or backoff strategy configured at this service level. |
+
+## 8.3 No Input/Output Validation
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any request with missing, malformed, or unexpected `materialNumber` value |
+| Action | No schema validation is performed |
+| Configuration Source | `svc_in_validator_options=none`, `svc_out_validator_options=none`; `VALIDATE-IN="$none"`, `VALIDATE-OUT="$none"` in flow.xml |
+| Service Called | N/A |
+| Result / Outcome | Invalid input passes through to `processNotification` without validation. Any resulting error would surface as a runtime exception from the downstream service. |
+
+## 8.4 No Circuit Breaker
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Repeated failures to SAP or Broker |
+| Action | No circuit breaker is configured |
+| Configuration Source | Circuit Breaker field is blank in Integration Register |
+| Service Called | N/A |
+| Result / Outcome | No automatic service isolation or fallback is in place. Failures are propagated directly to the caller. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 webMethods Broker Connection
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Broker Connection Alias | Must be configured and active | Required for publishing the `getNotification` document to the Broker |
+| Broker Event Type | `wm::is::ManPhotoManagementSystem::document::getNotification` | Must be registered on the Broker before deployment |
+| Storage Type | Guaranteed | Configured on the `getNotification` document; Broker must support guaranteed storage |
+| Time To Live | 0 (unlimited) | Documents will persist until consumed |
+| Client Validation | Enabled | Broker-side schema validation is active; document structure must match the registered event type |
+
+## 9.2 SAP Connectivity
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| SAP Connection / Adapter | Must be configured | Used by `processNotification` to invoke SAP RFC/BAPI for photo URL retrieval |
+| SAP RFC Function Module | Not explicitly named in source files | Inferred from `getPhotoURLRequest`/`getPhotoURLResponse` document structures; must be identified during deployment |
+| SAP Input Parameter | `I_MATERIALS[].MATNR` | Material number in SAP format (18-char, may require leading-zero padding) |
+| SAP Output Parameters | `O_PHOTO_COUNTS`, `O_PHOTO_URLS` | RFC output tables; field names must match the SAP function module definition |
+
+## 9.3 HTTP REST Endpoint Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Method | GET | Service is registered as a REST GET endpoint |
+| URL Alias | Not configured (svcInvkURLAlias is empty) | Standard IS URL path applies: `/invoke/ManPhotoManagementSystem.service.PhotoNotify/_get` |
+| Query Parameter | `materialNumber` (String) | Must be passed as a URL query parameter by the caller |
+| Content-Type (Response) | JSON or XML | Determined by IS REST dispatcher and Accept header from caller |
+| ACL | Not explicitly configured | IS default ACL applies; must be reviewed for production security requirements |
+
+**Expected HTTP Request Format:**
+
+```
+GET /invoke/ManPhotoManagementSystem.service.PhotoNotify/_get?materialNumber=<MATNR_VALUE>
+Host: <wm-is-host>:<port>
+Accept: application/json
+Authorization: Basic <credentials>
+```
+
+**Example with a material number:**
+
+```
+GET /invoke/ManPhotoManagementSystem.service.PhotoNotify/_get?materialNumber=000000000000012345
+Host: integration-server.example.com:5555
+Accept: application/json
+Authorization: Basic dXNlcjpwYXNzd29yZA==
+```
+
+## 9.4 Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | ManPhotoManagementSystem | Must be deployed and active on the target IS instance |
+| Package Dependencies | ManPhotoManagementSystem (self-contained) | No external package dependencies declared; `pub.publish:envelope` is part of the WmPublic built-in package |
+| IS Version Compatibility | Requires IS supporting java 3.5 signature type and FLOW VERSION 3.0 | Confirm target IS version compatibility |
+| Audit Configuration | onError=true | Ensure IS audit subsystem is active in target environment |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create an HTTP GET endpoint** that accepts a single query parameter `materialNumber` (string, optional/nullable) and routes inbound requests to the photo notification processing logic.
+2. **Implement a delegation layer** equivalent to `_get`: validate (or pass through) the `materialNumber` parameter and invoke the core processing function (`processNotification` equivalent).
+3. **Implement the core processing function** (`processNotification`) that:
+   a. Receives `materialNumber` as input.
+   b. Constructs a SAP RFC/BAPI request using the `getPhotoURLRequest` structure, populating `I_MATERIALS[].MATNR` with the provided material number.
+   c. Invokes the SAP RFC function module to retrieve photo data.
+   d. Maps the SAP response (`O_PHOTO_COUNTS`, `O_PHOTO_URLS`) to the response structure.
+   e. Publishes a notification event (equivalent to `getNotification` Broker document) to the message broker infrastructure with guaranteed delivery, carrying at minimum the `materialNumber` field.
+4. **Implement guaranteed message delivery** for the notification event using the target platform's message broker or event bus, ensuring the event type is registered and storage is persistent.
+5. **Map SAP response fields** from RFC table output (`MATNR`, `PHOTO_COUNT`, `MATERIAL`, `PHOTO_SEQ`, `PHOTO_PURPOSE`, `PHOTO_TYPE`, `PHOTO_URL`, `ERDAT`, `ERZET`, `AEDAT`, `AEZEIT`) to the target response model.
+6. **Implement error handling**: wrap the SAP call and Broker publish in a try/catch block; log errors to the audit/monitoring system; return appropriate HTTP error responses to the caller on failure.
+7. **Configure no retry logic** at the HTTP endpoint level (retry_max=0) unless the migration requirements specify otherwise.
+8. **Disable input/output schema validation** at the entry point layer to match current behaviour, unless the migration project mandates validation hardening.
+9. **Set the service as stateless** — no session or conversational state is maintained between requests.
+10. **Register the Broker/messaging event type** with the schema fields defined in `getNotification` (`materialNumber` + envelope metadata) prior to go-live.
+
+## 10.2 Key Business Rules
+
+- **Primary key:** `materialNumber` is the sole input key driving all downstream SAP lookups and notification events. All data retrieval is scoped to this single material number per request.
+- **SAP field naming:** SAP RFC fields use uppercase names (`MATNR`, `PHOTO_COUNT`, `MATERIAL`, `PHOTO_URL`, etc.) that must be preserved or explicitly mapped in the target integration.
+- **Guaranteed delivery:** The notification event (`getNotification`) must be published with guaranteed storage; at-most-once or best-effort delivery is not acceptable based on the Broker document configuration.
+- **Optional response tables:** `O_PHOTO_COUNTS` and `O_PHOTO_URLS` are marked as optional (`field_opt=true`); the integration must handle cases where SAP returns no photo data without raising an error.
+- **No input validation at entry point:** The current implementation performs no schema validation on `materialNumber`; downstream SAP or processing errors are the effective validation mechanism. This behaviour should be reviewed and potentially hardened during migration.
+- **Audit on error only:** Normal (successful) executions are not audited. Only error conditions generate audit records. This should be replicated or deliberately upgraded in the target platform.
+- **Date/time fields are strings:** SAP date fields (`ERDAT`, `AEDAT`) and time fields (`ERZET`, `AEZEIT`) are received as strings from SAP in `YYYYMMDD` and `HHMMSS` formats respectively. The target system must handle this formatting explicitly if date/time types are required.
+- **Integer fields via object wrapper:** `PHOTO_COUNT` and `PHOTO_SEQ` are typed as `java.lang.Integer` objects, not primitive strings. The target platform must handle nullable integer mapping appropriately.
+- **No circuit breaker:** The current integration has no fault-isolation pattern. If SAP or the Broker is unavailable, failures propagate directly to the caller.
+- **Barcode cross-reference capability:** The package contains `barcodeDetailsRequest`/`barcodeDetailsResponse` documents indicating a barcode-to-materialNumber resolution capability exists within the package, though it is not invoked by this specific service.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `ManPhotoManagementSystem.service.PhotoNotify:_get` | ManPhotoManagementSystem | Top-level REST entry point flow service |
+| `ManPhotoManagementSystem.process:processNotification` | ManPhotoManagementSystem | Internal process flow service; core business logic |
+| `ManPhotoManagementSystem.document:getNotification` | ManPhotoManagementSystem | Broker publishable IS Document Type; guaranteed storage; outbound to Broker |
+| `ManPhotoManagementSystem.document:getPhotoURLRequest` | ManPhotoManagementSystem | IS Document Type; SAP RFC input structure |
+| `ManPhotoManagementSystem.document:getPhotoURLResponse` | ManPhotoManagementSystem | IS Document Type; SAP RFC output structure |
+| `ManPhotoManagementSystem.document:barcodeDetailsRequest` | ManPhotoManagementSystem | IS Document Type; barcode lookup request (referenced in package, not in this flow) |
+| `ManPhotoManagementSystem.document:barcodeDetailsResponse` | ManPhotoManagementSystem | IS Document Type; barcode lookup response (referenced in package, not in this flow) |
+| `pub.publish:envelope` | WmPublic (webMethods built-in) | Standard Broker message envelope; recref in `getNotification` document |
+| SAP RFC Function Module | SAP (external) | Target RFC/BAPI for photo URL retrieval; name not declared in source files |
+| webMethods Broker | Broker infrastructure | Required for guaranteed publication of `getNotification` events |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for the `INT_00009` integration, from the inbound HTTP GET request through the webMethods IS processing chain to SAP and the webMethods Broker. The flow is synchronous from the caller's perspective (Request-Response pattern), while the Broker publication is a fire-and-forget side-effect with guaranteed delivery.
+
+```
+HTTP Consumer           webMethods IS                          webMethods Broker        SAP
+(External Client)    [_get | processNotification]             [Broker Event Bus]    [RFC/BAPI]
+      |                         |                                     |                  |
+      |  HTTP GET               |                                     |                  |
+      |  ?materialNumber=XXXX   |                                     |                  |
+      |------------------------>|                                     |                  |
+      |                         |                                     |                  |
+      |                  [_get executes]                              |                  |
+      |                  Receives: materialNumber                     |                  |
+      |                         |                                     |                  |
+      |                  INVOKE processNotification                   |                  |
+      |                  (pipeline: materialNumber)                   |                  |
+      |                         |                                     |                  |
+      |                  [processNotification executes]               |                  |
+      |                         |                                     |                  |
+      |                         |  Construct getPhotoURLRequest       |                  |
+      |                         |  (I_MATERIALS[].MATNR = matNum)     |                  |
+      |                         |                                     |                  |
+      |                         |------ RFC Call: getPhotoURL ------->|                  |
+      |                         |       (I_MATERIALS[].MATNR)         |                  |
+      |                         |                                     |                  |
+      |                         |<--- RFC Response: O_PHOTO_COUNTS ---|                  |
+      |                         |                  O_PHOTO_URLS       |                  |
+      |                         |                                     |                  |
+      |                         |  Construct getNotification doc      |                  |
+      |                         |  (materialNumber)                   |                  |
+      |                         |                                     |                  |
+      |                         |-- pub.publish:publish ------------->|                  |
+      |                         |   (wm::is::ManPhotoManagementSystem |                  |
+      |                         |    ::document::getNotification)     |                  |
+      |                         |   [Guaranteed Storage]              |                  |
+      |                         |                                     |                  |
+      |                         |<-- Publish Acknowledged ------------|                  |
+      |                         |                                     |                  |
+      |                  [processNotification returns]                |                  |
+      |                  Pipeline populated with response data        |                  |
+      |                         |                                     |                  |
+      |                  [_get returns]                               |                  |
+      |                  CLEANUP="true" applied                       |                  |
+      |                         |                                     |                  |
+      |<-- HTTP Response -------|                                     |                  |
+      |   (Photo notification   |                                     |                  |
+      |    data serialised)     |                                     |                  |
+      |                         |                                     |                  |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following ASCII-art tree represents the complete FLOW structure of the `_get` service as defined in `flow.xml`, including all attributes and the single processing step. Because `processNotification`'s internal flow definition is not provided in the source files, its internal structure is noted as undisclosed.
+
+```
+FLOW [ManPhotoManagementSystem.service.PhotoNotify:_get]
+│
+│   VERSION    : 3.0
+│   CLEANUP    : true
+│   Sig Type   : java 3.5
+│   Stateless  : yes
+│   Audit      : off (onError=true)
+│   Retry Max  : 0
+│   Input Val  : none
+│   Output Val : none
+│
+└── INVOKE [Step 1]
+        SERVICE    : ManPhotoManagementSystem.process:processNotification
+        COMMENT    : "--get Photo Notification--"
+        VALIDATE-IN: $none
+        VALIDATE-OUT: $none
+        TIMEOUT    : (not set)
+        │
+        │   Pipeline IN:
+        │     materialNumber  [String]  ← from HTTP GET query param
+        │
+        │   Pipeline OUT:
+        │     (populated by processNotification — undisclosed)
+        │
+        └── [processNotification INTERNAL FLOW — source not provided]
+                  (Inferred steps based on document models and metadata:)
+                  ├── MAP: Construct getPhotoURLRequest
+                  │         materialNumber → I_MATERIALS[0].MATNR
+                  ├── INVOKE: SAP RFC/BAPI (photo URL retrieval)
+                  │         IN : getPhotoURLRequest (I_MATERIALS[].MATNR)
+                  │         OUT: getPhotoURLResponse (O_PHOTO_COUNTS, O_PHOTO_URLS)
+                  ├── MAP: Construct getNotification Broker document
+                  │         materialNumber → getNotification.materialNumber
+                  └── INVOKE: pub.publish:publish
+                              IN : getNotification document
+                              Broker Event: wm::is::ManPhotoManagementSystem
+                                            ::document::getNotification
+                              Storage: guaranteed | TTL: 0
+```
+
+---
+
+*— End of Design Document —*

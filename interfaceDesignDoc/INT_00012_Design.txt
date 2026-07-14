@@ -1,0 +1,1054 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManRegCustRealTimeProvider.service:registerCustomer`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00012 |
+| Source Package | ManRegCustRealTimeProvider |
+| Source Service | registerCustomer |
+| Source System | webMethods IS |
+| FQN (Top-Level Service) | ManRegCustRealTimeProvider.service:registerCustomer |
+| Protocol(s) | HTTP REST (inbound); webMethods Broker (outbound); SAP RFC via WmSAP Adapter (outbound to SAP) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | N/A |
+| Internal Call Chain | registerCustomer → registerCustomer |
+| End-to-End Flow Description | SOURCE (ManRegCustRealTimeProvider): The 'registerCustomer' service is the top-level entry point. Delivers data to SAP system via adapter connection. INTERNAL CHAIN: registerCustomer → registerCustomer. TARGET SYSTEM: SAP |
+| Target / End Service | ManRegCustRealTimeProvider.service:registerCustomer |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManRegCustRealTimeConsumer, ManRegCustRealTimeProvider |
+| Audit Level | (not configured — audit_level: off) |
+| Retry Max | 0 |
+| Circuit Breaker | (not configured) |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration provides a real-time customer registration capability that receives customer and dealership data from an inbound HTTP REST caller, processes and validates the payload, dispatches the registration to a downstream SAP system via the WmSAP RFC adapter (through the consumer service `ManRegCustRealTimeConsumer.service:registerCustomer`), transforms the SAP response data into a rich structured output, conditionally publishes simulcast-related customer data to a webMethods Broker topic, and returns a structured response to the original caller.
+
+The service acts as the **provider-side orchestration layer** for the Manual Register Customer Real-Time business process. It:
+
+1. Receives a customer registration request (`regCustInput` → `ManRegCustRealTimeProvider.doc:inputRegisterCustomer`) containing personal details, identity verification data (driver's licence, passport, Medicare), dealership affiliations, and supporting document URLs.
+2. Delegates to the consumer service which calls SAP via RFC to create or update the customer record.
+3. Transforms the multi-entity SAP response (CUSTOMERS, CUSTOMER_CATEGORY, CUSTOMER_CATEGORY_TX, CUSTOMER_DETAILS, CUSTOMER_PARTNES, CUSTOMER_REGIONS, CUSTOMER_ROLES) into seven XML string fields using custom mapping services and utility conversion.
+4. Conditionally publishes data to the Simulcast system if SIM2 customer records are present in the response.
+5. Sends notification emails depending on environment and outcome.
+6. Returns the structured `regCustOutput` (`ManRegCustRealTimeProvider.doc:outputRegisterCustomer`) to the caller, then clears the pipeline preserving only the output document.
+
+---
+
+## 1.2 Service Description from Source
+
+*(The `node.ndf` for the service itself carries no `node_comment`. The parent document `inputRegisterCustomer/node.ndf` carries the following developer comment, which is the closest authored description for this integration's data contract:)*
+
+> `*****************************************************************************************`
+>
+> `Author: Murali Krishna Kolli`
+>
+> `User: murali.kolli`
+>
+> `Date :31/05/2022`
+>
+> `Change Number: RFC******`
+>
+> `Change Description: An additional field "vicroadClientNo" been included as part of dealerships document`
+>
+> `******************************************************************************************`
+
+*(The consumer input document `ManRegCustRealTimeConsumer.doc:registerCustomerInput/node.ndf` carries:)*
+
+> `Author: Murali Krishna Kolli` | `User: murali.kolli` | `Date :01/06/2022` | `Change Number: RFC******` | `Change Description: An additional field "vicroadClientNo" been included as part of dealerships document`
+
+---
+
+## 1.3 High-Level Flow Summary
+
+1. **Pipeline debug snapshot (active):** `pub.flow:savePipelineToFile` saves the current pipeline to a file named `reg` for diagnostic purposes.
+2. **Pipeline restore (disabled):** `pub.flow:restorePipelineFromFile` — disabled step that would restore pipeline from file `reg`.
+3. **Main SEQUENCE (EXIT-ON SUCCESS) begins.**
+4. **TRY SEQUENCE (EXIT-ON FAILURE) begins.**
+   - **Initialise output structure:** A standalone MAP initialises `regCustOutput` (typed as `ManRegCustRealTimeProvider.doc:outputRegisterCustomer`) with empty `return` and `customerData` sub-structures.
+   - **Disabled LOOP over `regCustInput/dealerships`** — disabled block that would trim `abn` values and perform ABN validation via `FmInternet.Customer:checkValue`.
+   - **Invoke consumer service:** `ManRegCustRealTimeConsumer.service:registerCustomer` is called, mapping `regCustInput` to `ManRegCustRealTimeConsumer.doc:registerCustomerInput`. Outputs `registerCustomerOutput` (FmSystem.SysTypes:Result) and `customerData` (ManRegCustRealTimeConsumer.doc:customerData) are mapped back: result into `regCustOutput/return`, CUSTOMERS array into `regCustOutput/customerData/CUSTOMERS`.
+   - **Get environment:** `FmSystem.Services:getEnvironment` retrieves the `system` variable (DEV/QA/PRD).
+   - **Data mapping — Seller structures:** A standalone MAP with six embedded MAPINVOKE calls transforms SAP response arrays:
+     - `ManRegCustRealTimeProvider.mapping:SellerCategory` — maps `CUSTOMER_CATEGORY[]` → `SellerCategory`
+     - `ManRegCustRealTimeProvider.mapping:SellerCategoryName` — maps `CUSTOMER_CATEGORY_TX[]` → `SellerCategoryName`
+     - `ManRegCustRealTimeProvider.mapping:SellerDetails` — maps `CUSTOMER_DETAILS[]` → `SellerDetails`
+     - `ManRegCustRealTimeProvider.mapping:Sellers` — maps `CUSTOMERS[]` → `Sellers`
+     - `ManRegCustRealTimeProvider.mapping:SellerPartners` — maps `CUSTOMER_PARTNES[]` → `SellerPartners`
+     - `ManRegCustRealTimeProvider.mapping:SellerRegions` — maps `CUSTOMER_REGIONS[]` → `SellerRegions`
+     - `ManRegCustRealTimeProvider.mapping:SellerRoles` — maps `CUSTOMER_ROLES[]` → `SellerRoles`
+   - **XML serialisation:** A standalone MAP with six embedded MAPINVOKE calls serialises each Seller document to XML strings via `ManRegCustRealTimeProvider.util:documentToXmlString`, writing results into `regCustOutput/customerData/xmlSellerCategory`, `xmlSellerCategoryName`, `xmlSellerDetails`, `xmlSeller`, `xmlSellerPartners`, `xmlSellerRegions`, `xmlSellerRoles`.
+   - **Simulcast size check:** `pub.list:sizeOfList` counts `customerData/SIM2_CUSTOMER` array.
+   - **Conditional simulcast publish (BRANCH on `/size`):**
+     - If `size == 0`: no-op sequence.
+     - If `size != 0` (default): invokes `ManRegCustRealTimeConsumer.service:publishToSimulcast` with SIM2_CUSTOMER, SIM2_CUSTOMERPARTNERS, SIM2_CUSTOMERROLES, and SIM_APPID data.
+   - **Serialise full output for email:** `pub.xml:documentToXMLString` converts `regCustOutput` to `dataContentWebSite` XML string.
+   - **Get environment again:** `FmSystem.Services:getEnvironment` re-reads `system`.
+   - **Environment-branched email notification (BRANCH on `/system`):**
+     - **DEV branch:** `ManRegCustRealTimeProvider.util:notifyByemail` — sends email with application=`RegisterCustomerRealTime`, function=`POST to webSite`, subject=`Data Input/Output`, type=`success`, dataContent=`regCustInput`, statusContent=`dataContentWebSite`. No ccEmail.
+     - **$default branch:** Same email utility called but also sets `ccEmail` to a configured address list. (Addresses redacted in source — represented as `[REDACTED]`.)
+5. **CATCH SEQUENCE (EXIT-ON DONE):**
+   - `pub.flow:getLastError` retrieves the exception info into `lastError`.
+   - `FmSystem.Services:result` is called to build an error result with RETURN type=`E`, message from `lastError/localizedError`, ID=`WM`, NUMBER=`9999`.
+   - Output mapping copies the error result into `registerCustomerOutput`; drops SAP runtime fields (`$runtime`, `$rfctime`, `$encoding`, `$call`, `CUSTOMERNO`, `RETURN`).
+6. **Pipeline cleanup:** `pub.flow:clearPipeline` is called, preserving only `regCustOutput`.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `regCustInput` | Record (recref: `ManRegCustRealTimeProvider.doc:inputRegisterCustomer`) | Top-level input document containing application context, customer personal/identity/address/payment details, optional secondary customer (`customerX`), optional document URLs, and an array of dealership affiliations |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `regCustOutput` | Record (recref: `ManRegCustRealTimeProvider.doc:outputRegisterCustomer`) | Top-level output document containing a `return` (FmSystem.SysTypes:Result with result/message/code) and a `customerData` block holding the CUSTOMERS array and seven XML strings representing Seller entity data |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (svc_type: flow, svc_subtype: default) |
+| Signature Type | Java 3.5 |
+| Stateless | Yes |
+| Audit Level | Off (audit_level: off; auditoption: 1) |
+| Audit Settings — startExecution | true |
+| Audit Settings — stopExecution | true |
+| Audit Settings — onError | true |
+| Audit Fields Input | null (none defined) |
+| Audit Fields Output | null (none defined) |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker | Not configured |
+| HTTP Methods | N/A |
+| Caching | No |
+| Prefetch | No |
+| Cache TTL | 15 |
+| Pipeline Cleanup | Yes — `pub.flow:clearPipeline` at end of flow, preserving only `regCustOutput` |
+| Input Validation | None (svc_in_validator_options: none) |
+| Output Validation | None (svc_out_validator_options: none) |
+| Public | false |
+| System Service | No |
+| URL Alias | (none) |
+| icontext_policy | $null |
+
+---
+
+# 3. Detailed Flow Logic
+
+The flow is structured around a classic **Try/Catch** pattern implemented using nested webMethods SEQUENCE blocks. The outer wrapper is a `SEQUENCE EXIT-ON="SUCCESS"` containing a `SEQUENCE EXIT-ON="FAILURE"` (the Try block) and a `SEQUENCE EXIT-ON="DONE"` (the Catch block). The overall flow performs diagnostic pipeline capture, delegates to a consumer service for SAP interaction, transforms multi-entity SAP response data, conditionally publishes to Simulcast, sends environment-aware notification emails, and performs clean pipeline teardown. Several sub-steps within the Try block are disabled and represent development scaffolding.
+
+---
+
+### 3.1 Step 1 — Save Pipeline to File (Diagnostic)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.flow:savePipelineToFile` | Built-in webMethods diagnostic utility |
+| Status | **Active** | Runs on every invocation |
+| Input — `fileName` | Literal string value `"reg"` | Set via MAPSET |
+| Output | None mapped | File written to IS temp directory |
+| Business Logic | Captures a snapshot of the entire pipeline at service entry for debugging/support purposes | Should be disabled or removed in production |
+
+---
+
+### 3.2 Step 2 — Restore Pipeline from File (Disabled)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.flow:restorePipelineFromFile` | Built-in webMethods utility |
+| Status | **DISABLED** | Not executed |
+| Input — `fileName` | Literal `"reg"` | Would restore from same debug file |
+| Input — `merge` | (not mapped) | Optional merge flag |
+
+---
+
+### 3.3 Step 3 — Main SEQUENCE (TRY Block) Entry
+
+The `SEQUENCE EXIT-ON="FAILURE"` block begins here. All primary business logic executes within this block. Any unhandled exception propagates to the Catch block (Step 16).
+
+---
+
+### 3.4 Step 4 — Initialise Output Structure
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Step Type | MAP (STANDALONE) | |
+| Purpose | Pre-populate `regCustOutput` with empty sub-structures to guarantee output fields exist even if SAP returns no data | |
+| Target Variable | `regCustOutput` typed as `ManRegCustRealTimeProvider.doc:outputRegisterCustomer` | |
+| Initialised Sub-fields | `return { result: "", message: "", code: "" }` and `customerData { CUSTOMERS[], xmlSeller:"", xmlSellerCategory:"", xmlSellerCategoryName:"", xmlSellerDetails:"", xmlSellerPartners:"", xmlSellerRegions:"", xmlSellerRoles:"" }` | Values set via MAPSET |
+
+---
+
+### 3.5 Step 5 — ABN Trim Loop (Disabled)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Step Type | LOOP over `regCustInput/dealerships` | **DISABLED** |
+| Purpose | Would iterate each dealership, trim whitespace from `abn` field using `pub.string:trim`, and write trimmed value back | Not executed at runtime |
+
+---
+
+### 3.6 Step 6 — ABN Validation BRANCH (Disabled)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Step Type | BRANCH SWITCH on `regCustInput/dealerships/abn` | **DISABLED** |
+| Purpose | Would call `FmInternet.Customer:checkValue` to validate ABN format; on invalid ABN (default branch), would call `FmSystem.Services:result` with a synthetic SAP RETURN of TYPE=`E`, MESSAGE=`"Enter a valid ABN"`, ID=`WM`, NUMBER=`9999`, then EXIT SUCCESS | Not executed |
+
+---
+
+### 3.7 Step 7 — Invoke Consumer registerCustomer (SAP Call)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `ManRegCustRealTimeConsumer.service:registerCustomer` | Consumer package; calls SAP RFC |
+| Status | **Active** | Core integration step |
+| Input Mapping | `regCustInput` (typed `ManRegCustRealTimeProvider.doc:inputRegisterCustomer`) → `ManRegCustRealTimeConsumer.doc:registerCustomerInput/registerCustomerInput` (typed `ManRegCustRealTimeConsumer.types:registerCustomerInput`) | Full document copy |
+| Output — `registerCustomerOutput` | Type: `FmSystem.SysTypes:Result` | SAP operation result (result/message/code) |
+| Output — `customerData` | Type: `ManRegCustRealTimeConsumer.doc:customerData` | SAP response data including CUSTOMERS, CUSTOMER_CATEGORY, CUSTOMER_CATEGORY_TX, CUSTOMER_DETAILS, CUSTOMER_PARTNES, CUSTOMER_REGIONS, CUSTOMER_ROLES, SIM2 arrays |
+| Post-mapping | `registerCustomerOutput` → `regCustOutput/return` (FmSystem.SysTypes:Result) | Result status mapped to output |
+| Post-mapping | `customerData/CUSTOMERS[]` → `regCustOutput/customerData/CUSTOMERS[]` | Raw CUSTOMERS array preserved in output |
+
+---
+
+### 3.8 Step 8 — Get Environment (First Call)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `FmSystem.Services:getEnvironment` | Retrieves system environment indicator |
+| Input | None | |
+| Output — `system` | String: `DEV`, `QA`, or `PRD` | Used later in email BRANCH |
+
+---
+
+### 3.9 Step 9 — Seller Data Mapping (Standalone MAP with MAPINVOKEs)
+
+This standalone MAP block (labelled "Map data to structure") uses six sequential embedded `MAPINVOKE` calls to transform SAP response table arrays from `customerData` into typed Seller document references. Each MAPINVOKE calls a dedicated mapping service.
+
+#### 3.9.1 — SellerCategory Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerCategory` | |
+| Input | `customerData/CUSTOMER_CATEGORY[]` → `SELLERCATEGORY[]` (fields: SYSID, SELCATCODE) | Array copy |
+| Output | `SellerCategory` (type: `ManRegCustRealTimeProvider.doc:SellerCategory`) | First element `SellerCategory(0)` → `SellerCategory` |
+
+#### 3.9.2 — SellerCategoryName Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerCategoryName` | |
+| Input | `customerData/CUSTOMER_CATEGORY_TX[]` → `SELLERCATEGORYNAME[]` (fields: SYSID, SELCATCODE, LANGCODE, SELCATDES) | |
+| Output | `SellerCategoryName` (type: `ManRegCustRealTimeProvider.doc:SellerCategoryName`) | First element `SellerCategoryName(0)` → `SellerCategoryName` |
+
+#### 3.9.3 — SellerDetails Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerDetails` | |
+| Input | `customerData/CUSTOMER_DETAILS[]` → `SELLERDETAILS[]` (fields: SYSID, SELLERID, LANGCODE, NAME, STREET, CITY, STATE, POSTCODE, COUNTRY, URL, IMGURL) | |
+| Output | `SellerDetails` (type: `ManRegCustRealTimeProvider.doc:SellerDetails`) | First element `SellerDetails(0)` → `SellerDetails` |
+
+#### 3.9.4 — Sellers Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:Sellers` | |
+| Input | `customerData/CUSTOMERS[]` → `SELLERS[]` (fields: SYSID, SELLERID, USERID, CATCODE, ABN, DEALERLICNO, TZONEUCTOFFSET, CURCODE, DEALERID, DLMID, DEALERURL) | |
+| Output | `Sellers` (type: `ManRegCustRealTimeProvider.doc:Sellers`) | First element `Sellers(0)` → `Sellers` |
+
+#### 3.9.5 — SellerPartners Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerPartners` | |
+| Input | `customerData/CUSTOMER_PARTNES[]` → `SELLERPARTNERS[]` (fields: SYSID, SELLERID, PARTNERID, PARTNERTYPE) | Note: source field name `CUSTOMER_PARTNES` — likely a typo/abbreviation preserved from SAP RFC |
+| Output | `SellerPartners` (type: `ManRegCustRealTimeProvider.doc:SellerPartners`) | First element `SellerPartners(0)` → `SellerPartners` |
+
+#### 3.9.6 — SellerRegions Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerRegions` | |
+| Input | `customerData/CUSTOMER_REGIONS[]` → `SELLERREGIONS[]` (fields: APPID, SYSID, SELLERID, REGIONID) | |
+| Output | `SellerRegions` (type: `ManRegCustRealTimeProvider.doc:SellerRegions`) | First element `SellerRegions(0)` → `SellerRegions` |
+
+#### 3.9.7 — SellerRoles Mapping
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPINVOKE Service | `ManRegCustRealTimeProvider.mapping:SellerRoles` | |
+| Input | `customerData/CUSTOMER_ROLES[]` → `SELLERROLES[]` (fields: SYSID, SELLERID, ROLEID) | |
+| Output | `SellerRoles` (type: `ManRegCustRealTimeProvider.doc:SellerRoles`) | First element `SellerRoles(0)` → `SellerRoles` |
+
+---
+
+### 3.10 Step 10 — XML Serialisation of Seller Documents
+
+A second standalone MAP block (labelled "Convert to xml") contains seven MAPINVOKE calls to `ManRegCustRealTimeProvider.util:documentToXmlString`, converting each typed Seller document to an XML string and storing it in the output document.
+
+| Sub-step | Source Document | Output Field in regCustOutput |
+|---|---|---|
+| 1 | `SellerCategory` | `regCustOutput/customerData/xmlSellerCategory` |
+| 2 | `SellerCategoryName` | `regCustOutput/customerData/xmlSellerCategoryName` |
+| 3 | `SellerDetails` | `regCustOutput/customerData/xmlSellerDetails` |
+| 4 | `Sellers` | `regCustOutput/customerData/xmlSeller` |
+| 5 | `SellerPartners` | `regCustOutput/customerData/xmlSellerPartners` |
+| 6 | `SellerRegions` | `regCustOutput/customerData/xmlSellerRegions` |
+| 7 | `SellerRoles` | `regCustOutput/customerData/xmlSellerRoles` |
+
+Each MAPINVOKE passes the typed document as `document` (IData record) to the utility service, which returns `xmldata` (string), which is then MAPCOPIED into the appropriate `xmlSeller*` output field.
+
+---
+
+### 3.11 Step 11 — Simulcast Customer Count
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.list:sizeOfList` | Built-in list utility |
+| Input | `customerData/SIM2_CUSTOMER[]` → `fromList` (object array) | |
+| Output | `size` (string) | Count of SIM2_CUSTOMER records |
+| Business Logic | Used immediately in the next BRANCH step to determine whether Simulcast publishing is needed | |
+
+---
+
+### 3.12 Step 12 — Simulcast BRANCH (Conditional Publish)
+
+**BRANCH SWITCH on `/size`**
+
+#### Branch: `0` (no simulcast records)
+
+Empty SEQUENCE — no action taken.
+
+#### Branch: `$default` (simulcast records present)
+
+**Sub-step 12a — Publish to Simulcast:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `ManRegCustRealTimeConsumer.service:publishToSimulcast` | Publishes to webMethods Broker |
+| Input Mappings | `customerData/SIM2_CUSTOMER[]` → `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastInput/inputSimulcast/SIM2_CUSTOMER[]` | |
+| | `customerData/SIM2_CUSTOMERPARTNERS[]` → `inputSimulcast/SIM2_CUSTOMERPARTNERS[]` | |
+| | `customerData/SIM2_CUSTOMERROLES[]` → `inputSimulcast/SIM2_CUSTOMERROLES[]` | |
+| | `customerData/SIM_APPID` → `inputSimulcast/SIM_APPID` | |
+| Output | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastOutput` | |
+
+**Sub-step 12b — Serialise Simulcast Output for Email:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.xml:documentToXMLString` | |
+| Input | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastOutput` → `document`; `generateNilTags` = `"true"` | |
+| Output | `xmldata` → `dataContent` (string) | Used in subsequent notification email |
+
+**Sub-step 12c — Notify by Email (Simulcast result):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `ManRegCustRealTimeProvider.util:notifyByemail` | |
+| `application` | `"RegisterCustomerRealTime"` | Hard-coded |
+| `function` | `"Publish customer to Simulcast"` | Hard-coded |
+| `subject` | `"POST"` | Hard-coded |
+| `type` | `"any"` | Hard-coded |
+| `dataContent` | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastInput` (record) | Full simulcast input document |
+| `statusContent` | `dataContent` (XML string from step 12b) | Simulcast output XML |
+
+---
+
+### 3.13 Step 13 — Serialise Output for Website Email
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.xml:documentToXMLString` | |
+| Input | `regCustOutput` → `document`; `generateNilTags` = `"true"` | Full output document serialised |
+| Output | `xmldata` → `dataContentWebSite` | Used in environment-specific email |
+
+---
+
+### 3.14 Step 14 — Get Environment (Second Call)
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `FmSystem.Services:getEnvironment` | Re-reads environment for email BRANCH |
+| Output | `system` | DEV / QA / PRD |
+
+---
+
+### 3.15 Step 15 — Environment-Branched Email Notification
+
+**BRANCH SWITCH on `/system`**
+
+#### Branch: `DEV`
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `ManRegCustRealTimeProvider.util:notifyByemail` | |
+| `application` | `"RegisterCustomerRealTime"` | |
+| `function` | `"POST to webSite"` | |
+| `subject` | `"Data Input/Output"` | |
+| `type` | `"success"` | |
+| `dataContent` | `regCustInput` (record) | Input request data |
+| `statusContent` | `dataContentWebSite` | XML-serialised output |
+| `ccEmail` | (not set in DEV branch) | |
+
+#### Branch: `$default` (QA and PRD)
+
+Same as DEV with addition:
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `ccEmail` | `[REDACTED]` (one or more email addresses hard-coded in MAPSET) | Recipients redacted from source |
+
+---
+
+### 3.16 Step 16 — CATCH SEQUENCE (Error Handling)
+
+This `SEQUENCE EXIT-ON="DONE"` block executes only if the TRY block exits on FAILURE.
+
+| Sub-step | Service | Purpose |
+|---|---|---|
+| 16a | `pub.flow:getLastError` | Retrieves the most recent exception into `lastError` (type: `pub.event:exceptionInfo`) |
+| 16b | `FmSystem.Services:result` | Builds a SAP-format error RETURN structure and maps to `registerCustomerOutput` |
+
+Error RETURN structure built by MAPSET:
+
+| Field | Value |
+|---|---|
+| `RETURN/TYPE` | `"E"` |
+| `RETURN/MESSAGE` | `lastError/localizedError` (dynamic from caught exception) |
+| `RETURN/ID` | `"WM"` |
+| `RETURN/NUMBER` | `"9999"` |
+
+Output MAP drops: `result`, `RETURN` (raw), `$runtime`, `$rfctime`, `$encoding`, `$call`, `CUSTOMERNO`.
+
+Maps `result` (FmSystem.SysTypes:Result) → `registerCustomerOutput`.
+
+---
+
+### 3.17 Step 17 — Pipeline Cleanup
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `pub.flow:clearPipeline` | |
+| `preserve` array | `["regCustOutput"]` | Only output document retained |
+| Effect | All other pipeline variables are dropped | Ensures clean response with no internal leakage |
+
+---
+
+# 4. Data Models
+
+## 4.1 ManRegCustRealTimeProvider.doc:inputRegisterCustomer
+
+Top-level input document for the registerCustomer service. Contains application context, primary customer details, secondary customer details, document URLs, and a list of dealership affiliations.
+
+### application (record, optional)
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `id` | string | String | Application identifier (optional) |
+
+### customer (record)
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `language` | string (maxLength: 2) | String | Customer language code (e.g., EN) |
+| `title` | string (enum: Mr, Ms) | String | Salutation |
+| `firstname` | string (optional) | String | First name |
+| `middlename` | string (optional) | String | Middle name |
+| `lastName` | string (optional) | String | Last name / surname |
+| `emailAddress` | string (optional) | String | Contact email |
+| `street` | string (optional) | String | Street address |
+| `suburb` | string (optional) | String | Suburb / city |
+| `state` | string (optional) | String | State code |
+| `postCode` | string (optional) | String | Postal code |
+| `country` | string (optional, maxLength: 3) | String | ISO country code |
+| `poBoxNo` | string (optional) | String | PO Box number |
+| `poBoxCity` | string (optional) | String | PO Box city |
+| `poBoxState` | string (optional) | String | PO Box state |
+| `poBoxPostCode` | string (optional) | String | PO Box post code |
+| `poBoxCountry` | string (optional, maxLength: 3) | String | PO Box country code |
+| `faxNumber` | string (optional) | String | Fax number |
+| `phoneNumber` | string (optional) | String | Phone number |
+| `mobileNumber` | string (optional) | String | Mobile number |
+| `paymentType` | string (enum: CREDITCARD, INPERSON, PHUS, CALCUSTPH, CALCUSTMOB, STAFF) | String | Method of payment |
+| `paymentReceipt` | string (optional) | String | Payment receipt reference |
+| `userID` | string (optional) | String | User ID in system |
+| `buyerNo` | string (optional) | String | Buyer number |
+| `driverLicenseNo` | string (optional) | String | Driver licence number |
+| `driverLicenseState` | string (optional) | String | Issuing state of driver licence |
+| `driverLicenseExpiry` | string (optional) | String | Driver licence expiry date |
+| `passportNo` | string (optional) | String | Passport number |
+| `passportCountry` | string (optional) | String | Passport issuing country |
+| `passportExpiry` | string (optional) | String | Passport expiry date |
+| `dob` | string (optional) | String | Date of birth |
+| `recManheimInfo` | string/boolean (optional) | String | Consent flag — receive Manheim information |
+| `rec3rdPartyInfo` | string/boolean (optional) | String | Consent flag — receive third-party information |
+| `medicareNumber` | string (optional) | String | Medicare card number |
+| `medicareExpYearMonth` | gYearMonth (optional) | String | Medicare card expiry (year-month) |
+| `smsVerify` | string (optional) | String | SMS verification result: 1=Pass, 2=Fail, 3=NoCheck |
+| `driverLicenseCountry` | string (optional) | String | Driver licence issuing country |
+| `eqOutcome` | string (optional) | String | Equifax/identity check outcome |
+| `eqPoints` | string (optional) | String | Equifax points score |
+| `eqMessageID` | string (optional) | String | Equifax message identifier |
+| `custMembershipType` | string (enum: FULL, INTERNATIONAL, DEALER) | String | Customer membership category |
+| `eqURL` | string (optional) | String | Equifax report URL |
+| `eqConsent` | string (optional) | String | Equifax consent reference |
+| `cardNumber` | string | String | Driver licence card number (VicRoads card number — added RFC 2022) |
+
+### customerX (record, optional)
+
+Contains same fields as `customer` record above (title through eqMessageID subset) to support a secondary customer contact. Key fields: title, firstname, middlename, lastName, emailAddress, street, suburb, state, postCode, country, poBoxNo through poBoxCountry, faxNumber, phoneNumber, mobileNumber, paymentReceipt, userID, driverLicenseNo, driverLicenseState, driverLicenseExpiry, passportNo, passportCountry, passportExpiry, dob, recManheimInfo, rec3rdPartyInfo, medicareNumber, medicareExpYearMonth, smsVerify, driverLicenseCountry, eqOutcome, eqPoints, eqMessageID.
+
+### docUrls (record[], optional)
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `url` | string (optional) | String | URL of a supporting document |
+| `fileName` | string (optional) | String | File name of supporting document |
+
+### dealerships (record[], optional)
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `companyName` | string (optional) | String | Dealership company/trading name |
+| `membershipType` | string (enum: BUSINESS, FRANCHISEDDEALER, NONFRANCHISEDDEALER, WRECKERPANELSHOP) | String | Dealership membership category |
+| `street` | string (optional) | String | Dealership street address |
+| `suburb` | string (optional) | String | Dealership suburb |
+| `state` | string (optional) | String | Dealership state |
+| `postCode` | string (optional) | String | Dealership post code |
+| `country` | string (optional, maxLength: 3) | String | Dealership country code |
+| `faxNumber` | string (optional) | String | Dealership fax |
+| `phoneNumber` | string (optional) | String | Dealership phone |
+| `mobileNumber` | string (optional) | String | Dealership mobile |
+| `poBoxNo` through `poBoxCountry` | string (optional) | String | PO Box address fields (same as customer) |
+| `dealerLicense` | string (optional) | String | Dealer licence number |
+| `buyerNo` | string (optional) | String | Dealer buyer number |
+| `abn` | string (optional) | String | Australian Business Number |
+| `acn` | string (optional) | String | Australian Company Number |
+| `dealerLicenseExpiry` | string (optional) | String | Dealer licence expiry |
+| `email` | string (optional) | String | Dealership email address |
+| `businessVerified` | string (optional) | String | Business verification status flag |
+| `docUrls[]` | record array (optional) | IData[] | Document URLs for dealership verification docs |
+| `franchise[]` | record array (optional) | IData[] | Array of franchise codes: `{ franchiseCode: string }` |
+| `vicroadClientNo` | string (optional) | String | VicRoads client number (added RFC 01/06/2022) |
+
+---
+
+## 4.2 ManRegCustRealTimeProvider.doc:outputRegisterCustomer
+
+Top-level output document returned to the caller.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `return` | record (recref: FmSystem.SysTypes:Result) | IData | SAP-style result containing result code, message, and code fields |
+| `return/result` | string | String | Operation result indicator |
+| `return/message` | string | String | Human-readable result message |
+| `return/code` | string | String | Numeric result code |
+| `customerData` | record | IData | Customer data block from SAP response |
+| `customerData/CUSTOMERS[]` | record array | IData[] | Raw SAP CUSTOMERS table (mirrored from consumer response) |
+| `customerData/xmlSeller` | string | String | XML-serialised SellerDetails mapped from SAP CUSTOMERS |
+| `customerData/xmlSellerCategory` | string | String | XML-serialised SellerCategory data |
+| `customerData/xmlSellerCategoryName` | string | String | XML-serialised SellerCategoryName data |
+| `customerData/xmlSellerDetails` | string | String | XML-serialised SellerDetails (address/contact) |
+| `customerData/xmlSellerPartners` | string | String | XML-serialised SellerPartners data |
+| `customerData/xmlSellerRegions` | string | String | XML-serialised SellerRegions data |
+| `customerData/xmlSellerRoles` | string | String | XML-serialised SellerRoles data |
+
+---
+
+## 4.3 ManRegCustRealTimeConsumer.doc:registerCustomerInput
+
+Wrapper document passed to the consumer service. Contains a single nested typed record.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `registerCustomerInput` | record (recref: ManRegCustRealTimeConsumer.types:registerCustomerInput) | IData | The actual customer input data, typed against the consumer's own type definition. Contains same logical fields as `inputRegisterCustomer` |
+
+---
+
+## 4.4 ManRegCustRealTimeConsumer.doc:customerData
+
+The customer data response document returned by the consumer service from SAP.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `CUSTOMERS[]` | record array | IData[] | SAP CUSTOMERS table — seller master data |
+| `CUSTOMER_CATEGORY[]` | record array | IData[] | SAP seller category codes (SYSID, SELCATCODE) |
+| `CUSTOMER_CATEGORY_TX[]` | record array | IData[] | SAP seller category texts (SYSID, SELCATCODE, LANGCODE, SELCATDES) |
+| `CUSTOMER_DETAILS[]` | record array | IData[] | SAP seller details (SYSID, SELLERID, LANGCODE, NAME, STREET, CITY, STATE, POSTCODE, COUNTRY, URL, IMGURL) |
+| `CUSTOMER_PARTNES[]` | record array | IData[] | SAP seller partners (SYSID, SELLERID, PARTNERID, PARTNERTYPE) — note field name abbreviation |
+| `CUSTOMER_REGIONS[]` | record array | IData[] | SAP seller regions (APPID, SYSID, SELLERID, REGIONID) |
+| `CUSTOMER_ROLES[]` | record array | IData[] | SAP seller roles (SYSID, SELLERID, ROLEID) |
+| `SIM2_CUSTOMER[]` | record array | IData[] | Simulcast customer records |
+| `SIM2_CUSTOMERPARTNERS[]` | record array | IData[] | Simulcast customer partner records |
+| `SIM2_CUSTOMERROLES[]` | record array | IData[] | Simulcast customer role records |
+| `SIM_APPID` | string | String | Simulcast application identifier |
+
+---
+
+## 4.5 ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastInput
+
+Document passed to the Simulcast publishing service.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `inputSimulcast` | record | IData | Container for simulcast data |
+| `inputSimulcast/SIM2_CUSTOMER[]` | record array | IData[] | Simulcast customer records |
+| `inputSimulcast/SIM2_CUSTOMERPARTNERS[]` | record array | IData[] | Simulcast partner records |
+| `inputSimulcast/SIM2_CUSTOMERROLES[]` | record array | IData[] | Simulcast role records |
+| `inputSimulcast/SIM_APPID` | string | String | Simulcast application ID |
+
+---
+
+## 4.6 ManRegCustRealTimeProvider.doc:SellerCategory
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELCATCODE` | string | String | Seller category code |
+
+---
+
+## 4.7 ManRegCustRealTimeProvider.doc:SellerCategoryName
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELCATCODE` | string | String | Seller category code |
+| `LANGCODE` | string | String | Language code |
+| `SELCATDES` | string | String | Seller category description/name |
+
+---
+
+## 4.8 ManRegCustRealTimeProvider.doc:SellerDetails
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELLERID` | string | String | SAP seller identifier |
+| `LANGCODE` | string | String | Language code |
+| `NAME` | string | String | Seller name |
+| `STREET` | string | String | Street address |
+| `CITY` | string | String | City |
+| `STATE` | string | String | State |
+| `POSTCODE` | string | String | Post code |
+| `COUNTRY` | string | String | Country |
+| `URL` | string | String | Seller website URL |
+| `IMGURL` | string | String | Seller image URL |
+
+---
+
+## 4.9 ManRegCustRealTimeProvider.doc:Sellers
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELLERID` | string | String | SAP seller identifier |
+| `USERID` | string | String | User ID |
+| `CATCODE` | string | String | Category code |
+| `ABN` | string | String | Australian Business Number |
+| `DEALERLICNO` | string | String | Dealer licence number |
+| `TZONEUCTOFFSET` | string | String | Timezone UTC offset |
+| `CURCODE` | string | String | Currency code |
+| `DEALERID` | string | String | Dealer identifier |
+| `DLMID` | string | String | DLM identifier |
+| `DEALERURL` | string | String | Dealer URL |
+
+---
+
+## 4.10 ManRegCustRealTimeProvider.doc:SellerPartners
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELLERID` | string | String | Seller identifier |
+| `PARTNERID` | string | String | Partner identifier |
+| `PARTNERTYPE` | string | String | Partner type code |
+
+---
+
+## 4.11 ManRegCustRealTimeProvider.doc:SellerRegions
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `APPID` | string | String | Application identifier |
+| `SYSID` | string | String | SAP system identifier |
+| `SELLERID` | string | String | Seller identifier |
+| `REGIONID` | string | String | Region identifier |
+
+---
+
+## 4.12 ManRegCustRealTimeProvider.doc:SellerRoles
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `SYSID` | string | String | SAP system identifier |
+| `SELLERID` | string | String | Seller identifier |
+| `ROLEID` | string | String | Role identifier |
+
+---
+
+## 4.13 FmSystem.SysTypes:sapReturn
+
+SAP-standard return structure used in error handling.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `TYPE` | string | String | Return type: `S`=Success, `E`=Error, `W`=Warning, `I`=Info |
+| `ID` | string | String | Message class ID (e.g., `WM`) |
+| `NUMBER` | string | String | Message number (e.g., `9999`) |
+| `MESSAGE` | string | String | Human-readable message text |
+
+---
+
+## 4.14 FmSystem.SysTypes:Result
+
+Generic result document.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `result` | string | String | Result indicator |
+| `message` | string | String | Result message |
+| `code` | string | String | Result code |
+
+---
+
+## 4.15 ManRegCustRealTimeProvider.doc:inputQueryVeda
+
+*(Referenced in package documents — included for completeness)*
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `individualDetails/lastName` | string | String | Surname for Veda query |
+| `individualDetails/firstName` | string | String | First name for Veda query |
+| `individualDetails/otherGiveName` | string | String | Middle name for Veda query |
+| `individualDetails/dateOfBirth` | string | String | Date of birth |
+| `driversLicenseDetails/countryCode` | string | String | Country code for licence |
+| `driversLicenseDetails/stateCode` | string | String | State code for licence |
+| `driversLicenseDetails/licenseNumber` | string | String | Licence number |
+| `driversLicenseDetails/cardNumber` | string | String | VicRoads card number (added RFC 31/05/2022) |
+| `verificationType[]` | string array | String[] | Array of verification type codes |
+| `enquiryId` | string | String | Veda enquiry reference ID |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 ManRegCustRealTimeConsumer.service:registerCustomer
+
+**Package:** ManRegCustRealTimeConsumer | **Service Type:** Flow Service (consumer-side SAP RFC orchestrator)
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ManRegCustRealTimeConsumer.doc:registerCustomerInput` | record | `ManRegCustRealTimeConsumer.doc:registerCustomerInput` |
+| Output | `registerCustomerOutput` | record | `FmSystem.SysTypes:Result` |
+| Output | `customerData` | record | `ManRegCustRealTimeConsumer.doc:customerData` |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the wrapped `registerCustomerInput` document.
+- Invokes one or more SAP RFC function modules via the WmSAP Adapter connection to create/update the customer record in SAP.
+- SAP RFC parameters include all customer personal, address, identity, and dealership data translated from the consumer input type.
+- Returns `registerCustomerOutput` (FmSystem.SysTypes:Result) containing the SAP operation result code, message, and status.
+- Returns `customerData` containing SAP response tables: CUSTOMERS, CUSTOMER_CATEGORY, CUSTOMER_CATEGORY_TX, CUSTOMER_DETAILS, CUSTOMER_PARTNES, CUSTOMER_REGIONS, CUSTOMER_ROLES, and Simulcast-related SIM2 arrays.
+- The SAP connection alias and RFC function module names are configured within the WmSAP Adapter listener/notification configuration in the ManRegCustRealTimeConsumer package.
+
+---
+
+## 5.2 ManRegCustRealTimeConsumer.service:publishToSimulcast
+
+**Package:** ManRegCustRealTimeConsumer | **Service Type:** Flow Service (webMethods Broker publisher)
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastInput` | record | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastInput` |
+| Output | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastOutput` | record | `ManRegCustRealTimeConsumer.doc:registerCustomerSimulcastOutput` |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Receives the simulcast input document containing SIM2 customer, partner, and role arrays and the SIM_APPID.
+- Publishes the simulcast document to a webMethods Broker topic/document type.
+- The Broker connection and topic name are configured at the package/adapter level within ManRegCustRealTimeConsumer.
+- Returns a simulcast output document that is subsequently serialised to XML (`dataContent`) and sent in the notification email.
+
+---
+
+## 5.3 FmSystem.Services:result
+
+**Package:** FmSystem | **Service Type:** Flow Service (result builder utility)
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `RETURN` | record | `FmSystem.SysTypes:sapReturn` |
+| Output | `result` | record | `FmSystem.SysTypes:Result` |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Accepts a `FmSystem.SysTypes:sapReturn` record (TYPE, ID, NUMBER, MESSAGE).
+- Evaluates the TYPE field to determine success/failure.
+- Translates the SAP-format return into the platform-neutral `FmSystem.SysTypes:Result` (result/message/code) document.
+- Used in both the error catch block and in the disabled ABN validation branch.
+
+---
+
+## 5.4 FmSystem.Services:getEnvironment
+
+**Package:** FmSystem | **Service Type:** Flow Service (environment lookup utility)
+
+### 5.4.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | (none) | — | — |
+| Output | `system` | string | Enum: DEV, QA, PRD |
+
+### 5.4.2 Implementation Notes / Internal Flow Steps
+
+- Reads a system-level configuration property or global variable to determine the current deployment environment.
+- Returns a string value (`DEV`, `QA`, or `PRD`) that drives the email notification branching logic.
+- Called twice in the provider flow: once before the data mapping block, and once before the email notification block.
+
+---
+
+## 5.5 ManRegCustRealTimeProvider.mapping:SellerCategory
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.5.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERCATEGORY[]` | record array | Inline (SYSID, SELCATCODE) |
+| Output | `SellerCategory` | record | `ManRegCustRealTimeProvider.doc:SellerCategory` |
+
+### 5.5.2 Implementation Notes / Internal Flow Steps
+
+- Accepts a `SELLERCATEGORY` array sourced from `customerData/CUSTOMER_CATEGORY`.
+- Maps array elements to the typed `SellerCategory` document.
+- Returns the first element as the single `SellerCategory` output (array index 0 taken by caller).
+
+---
+
+## 5.6 ManRegCustRealTimeProvider.mapping:SellerCategoryName
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.6.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERCATEGORYNAME[]` | record array | Inline (SYSID, SELCATCODE, LANGCODE, SELCATDES) |
+| Output | `SellerCategoryName` | record | `ManRegCustRealTimeProvider.doc:SellerCategoryName` |
+
+### 5.6.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERCATEGORYNAME` array sourced from `customerData/CUSTOMER_CATEGORY_TX`.
+- Maps to typed `SellerCategoryName` document.
+- Caller takes first element (index 0).
+
+---
+
+## 5.7 ManRegCustRealTimeProvider.mapping:SellerDetails
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.7.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERDETAILS[]` | record array | Inline (SYSID, SELLERID, LANGCODE, NAME, STREET, CITY, STATE, POSTCODE, COUNTRY, URL, IMGURL) |
+| Output | `SellerDetails` | record | `ManRegCustRealTimeProvider.doc:SellerDetails` |
+
+### 5.7.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERDETAILS` array from `customerData/CUSTOMER_DETAILS`.
+- Maps to typed `SellerDetails` document; caller takes first element.
+
+---
+
+## 5.8 ManRegCustRealTimeProvider.mapping:Sellers
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.8.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERS[]` | record array | Inline (SYSID, SELLERID, USERID, CATCODE, ABN, DEALERLICNO, TZONEUCTOFFSET, CURCODE, DEALERID, DLMID, DEALERURL) |
+| Output | `Sellers` | record | `ManRegCustRealTimeProvider.doc:Sellers` |
+
+### 5.8.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERS` array sourced from `customerData/CUSTOMERS`.
+- Maps to typed `Sellers` document; caller takes first element.
+
+---
+
+## 5.9 ManRegCustRealTimeProvider.mapping:SellerPartners
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.9.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERPARTNERS[]` | record array | Inline (SYSID, SELLERID, PARTNERID, PARTNERTYPE) |
+| Output | `SellerPartners` | record | `ManRegCustRealTimeProvider.doc:SellerPartners` |
+
+### 5.9.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERPARTNERS` array from `customerData/CUSTOMER_PARTNES` (note: SAP field name abbreviation).
+- Maps to typed `SellerPartners`; caller takes first element.
+
+---
+
+## 5.10 ManRegCustRealTimeProvider.mapping:SellerRegions
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.10.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERREGIONS[]` | record array | Inline (APPID, SYSID, SELLERID, REGIONID) |
+| Output | `SellerRegions` | record | `ManRegCustRealTimeProvider.doc:SellerRegions` |
+
+### 5.10.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERREGIONS` array from `customerData/CUSTOMER_REGIONS`.
+- Maps to typed `SellerRegions`; caller takes first element.
+
+---
+
+## 5.11 ManRegCustRealTimeProvider.mapping:SellerRoles
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Mapping Service
+
+### 5.11.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `SELLERROLES[]` | record array | Inline (SYSID, SELLERID, ROLEID) |
+| Output | `SellerRoles` | record | `ManRegCustRealTimeProvider.doc:SellerRoles` |
+
+### 5.11.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `SELLERROLES` array from `customerData/CUSTOMER_ROLES`.
+- Maps to typed `SellerRoles`; caller takes first element.
+
+---
+
+## 5.12 ManRegCustRealTimeProvider.util:documentToXmlString
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Utility Flow/Java Service
+
+### 5.12.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `document` | record (IData) | Any IData document |
+| Output | `xmldata` | string | XML string representation |
+
+### 5.12.2 Implementation Notes / Internal Flow Steps
+
+- Converts an IData document to an XML-formatted string.
+- Likely wraps or delegates to `pub.xml:documentToXMLString` with specific formatting settings.
+- Called seven times (once per Seller entity type) in the "Convert to xml" MAP block.
+
+---
+
+## 5.13 ManRegCustRealTimeProvider.util:notifyByemail
+
+**Package:** ManRegCustRealTimeProvider | **Service Type:** Utility Flow/Java Service (email notification)
+
+### 5.13.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `application` | string | Application context name |
+| Input | `function` | string | Function description |
+| Input | `subject` | string | Email subject or operation name |
+| Input | `dataContent` | record or string | Primary content payload |
+| Input | `dataContent1` | string (optional) | Secondary content (unused in active calls) |
+| Input | `statusContent` | string | Status/secondary content (XML string) |
+| Input | `type` | string (enum: error, success, any) | Notification type filter |
+| Input | `ccEmail` | string (optional) | CC email address(es) |
+| Output | (none defined) | — | — |
+
+### 5.13.2 Implementation Notes / Internal Flow Steps
+
+- Sends an email notification based on the `type` parameter.
+- Formats a message body using `application`, `function`, `subject`, `dataContent`, and `statusContent` fields.
+- When `type=success`, sends only on successful outcomes; `type=any` sends regardless of outcome.
+- Routes to a configured SMTP/mail server via wm built-in email capabilities.
+- The `ccEmail` field routes an additional copy to specified addresses (used for non-DEV environments).
+
+---
+
+## 5.14 FmInternet.Customer:checkValue (Disabled)
+
+**Package:** FmInternet | **Service Type:** Flow/Java Service (ABN validation — currently disabled)
+
+### 5.14.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `in` | string | Value to check (ABN string) |
+| Output | `out` | string | Validation result |
+
+### 5.14.2 Implementation Notes / Internal Flow Steps
+
+- Validates an ABN string for correct format and/or checksum.
+- Currently disabled — was part of an ABN validation gate prior to SAP registration.
+- When active, the BRANCH on `/out` would short-circuit with an error response if the ABN was invalid.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:savePipelineToFile` | Serialises the current pipeline state to a named file on the IS filesystem. Used here for diagnostic capture at service entry. |
+| `pub.flow:restorePipelineFromFile` | Restores pipeline state from a previously saved file. Present but **disabled** in this flow. |
+| `pub.flow:getLastError` | Retrieves the most recent error/exception from the IS error stack into the `lastError` pipeline variable (type: `pub.event:exceptionInfo`). |
+| `pub.flow:clearPipeline` | Clears all pipeline variables, with an optional `preserve` array specifying variables to retain. Used at flow exit to retain only `regCustOutput`. |
+| `pub.string:trim` | Removes leading/trailing whitespace from a string. Used in the **disabled** dealership loop to clean ABN values. |
+| `pub.list:sizeOfList` | Returns the size of a list/array as a string. Used to count `SIM2_CUSTOMER` records for the Simulcast branch decision. |
+| `pub.xml:documentToXMLString` | Serialises an IData document to an XML string. Used twice in the active flow: once to serialise simulcast output, once to serialise `regCustOutput` for email. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `regCustInput` | Record (`ManRegCustRealTimeProvider.doc:inputRegisterCustomer`) | **Created** at service entry (input signature) | Step 0 — Service Invocation |
+| `fileName` | string | **Created** (value: `"reg"`) | Step 1 (savePipelineToFile MAPSET) |
+| `fileName` | string | **Deleted** implicitly after savePipelineToFile | Step 1 |
+| `regCustOutput` | Record (`ManRegCustRealTimeProvider.doc:outputRegisterCustomer`) | **Created** with empty sub-structure | Step 4 (initialise MAP) |
+| `ManRegCustRealTimeConsumer.doc:registerCustomerInput` | Record | **Created** by input MAP | Step 7 (consumer service input map) |
+| `registerCustomerOutput` | Record (`FmSystem.SysTypes:Result`) | **Created** by consumer service output | Step 7 |
+| `customerData` | Record (`ManRegCustRealTimeConsumer.doc:customerData`) | **Created** by consumer service

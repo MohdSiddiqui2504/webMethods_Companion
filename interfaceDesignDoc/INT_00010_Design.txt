@@ -1,0 +1,733 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManPhotoManagementSystem.service.FetchURL:_post`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00010 |
+| Source Package | ManPhotoManagementSystem |
+| Source Service | _post |
+| Source System | webMethods IS |
+| FQN (Top-Level Service) | ManPhotoManagementSystem.service.FetchURL:_post |
+| Protocol(s) | HTTP REST (inbound POST) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | POST |
+| Internal Call Chain | _post → processURL → processPhoto |
+| End-to-End Flow Description | SOURCE (ManPhotoManagementSystem): The '_post' service is the top-level entry point. This API is provided to retrieve URL and Photo details from SAP. |
+| Developer | Sowmya |
+| Development Date | 13/01/2022 |
+| Developer Comments | This get service fetches URL and photo data from SAP. Sends request to HTTP/REST endpoint. INTERNAL CHAIN: _post → processURL → processPhoto. TARGET SYSTEM: SAP |
+| Target / End Service | ManPhotoManagementSystem.service.FetchURL:_post |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManPhotoManagementSystem |
+| Audit Level | (not configured) |
+| Retry Max | (not configured) |
+| Circuit Breaker | (not configured) |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration provides a synchronous HTTP REST API endpoint (`_post`) within the `ManPhotoManagementSystem` package on webMethods Integration Server. The primary business purpose is to enable consuming applications to retrieve photo URL and photo count data for one or more materials from the SAP backend system.
+
+The caller submits a POST request containing a list of SAP material numbers (`MATNR`). The webMethods IS service processes the request, delegates to internal services (`processURL` and `processPhoto`) to communicate with SAP, and returns two structured result sets:
+
+1. **O_PHOTO_URLS** — An array of photo URL records per material, including photo type, purpose, sequence, URL, and audit date/time stamps sourced from SAP.
+2. **O_PHOTO_COUNTS** — An array of photo count records per material, providing the total number of photos available in SAP for each material number.
+
+This interface operates in a request-response (synchronous) pattern: the calling client blocks while the integration retrieves data from SAP and returns the response in a single HTTP transaction.
+
+The integration is stateless, performs no caching, and targets SAP as the authoritative data source for product photo management information.
+
+## 1.2 Service Description from Source
+
+The following is the verbatim developer description text found in the `node.ndf` comment field for the `_post` service:
+
+> ```
+> *** This API is provided to retrieve URL and Photo details from SAP.
+>
+> Developer   Date                Comments
+>
+> Sowmya      13/01/2022      This get service fetches URL and photo data from SAP.
+> ```
+
+## 1.3 High-Level Flow Summary
+
+1. **Inbound HTTP POST received** — An external client sends an HTTP POST request to the webMethods IS endpoint bound to `ManPhotoManagementSystem.service.FetchURL:_post`. The request body is deserialized into the pipeline as a `getPhotoURLRequest` document containing `I_MATERIALS[]` (array of `MATNR` values).
+2. **Input mapping for processURL** — The `_post` flow service maps `getPhotoURLRequest/I_MATERIALS` from the inbound pipeline to the `I_MATERIALS` input parameter expected by `ManPhotoManagementSystem.process:processURL`.
+3. **Invoke processURL** — The flow invokes `ManPhotoManagementSystem.process:processURL`, which sends the material list to SAP (via RFC or HTTP/REST) and retrieves photo URL and photo count data.
+4. **processURL invokes processPhoto** — Internally, `processURL` delegates further processing to `ManPhotoManagementSystem.process:processPhoto`, which handles photo-specific data retrieval or transformation from SAP.
+5. **Output mapping from processURL** — After `processURL` completes, the `_post` flow maps the output variables (`O_PHOTO_URLS[]`, `O_PHOTO_COUNTS[]`, `$rfcname`, `$tid`, `$action`) into the response pipeline.
+6. **Pipeline cleanup** — The `getPhotoURLRequest` document is deleted from the pipeline (via `MAPDELETE`) as part of post-invocation output mapping.
+7. **HTTP Response returned** — The structured response containing `O_PHOTO_URLS[]` and `O_PHOTO_COUNTS[]` is serialised and returned synchronously to the calling client as the HTTP response body.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `getPhotoURLRequest` | Record (document reference) — `ManPhotoManagementSystem.document:getPhotoURLRequest` | Top-level inbound request document. Contains the list of SAP material numbers for which photo URL and count data is to be retrieved. |
+| `getPhotoURLRequest/I_MATERIALS` | Record Array (`IData[]`) | Array of material number entries. Each entry contains a single field `MATNR`. |
+| `getPhotoURLRequest/I_MATERIALS[]/MATNR` | String | SAP material number. Identifies the material for which photo data is requested. |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `O_PHOTO_URLS` | Record Array (`IData[]`) — Optional | Array of photo URL records returned from SAP. Each record contains photo identification and URL data for a given material. |
+| `O_PHOTO_URLS[]/MATERIAL` | String | SAP material number associated with the photo URL entry. |
+| `O_PHOTO_URLS[]/PHOTO_TYPE` | String | Classification or type of the photo (e.g., primary, thumbnail). |
+| `O_PHOTO_URLS[]/PHOTO_URL` | String | The URL string pointing to the photo resource in SAP. |
+| `O_PHOTO_COUNTS` | Record Array (`IData[]`) — Optional | Array of photo count records returned from SAP. Each record provides the total number of photos for a given material. |
+| `O_PHOTO_COUNTS[]/MATNR` | String | SAP material number associated with the photo count entry. |
+| `O_PHOTO_COUNTS[]/PHOTO_COUNT` | Object (`java.lang.Integer`) | Total number of photos available in SAP for the material. |
+| `$rfcname` | String | Name of the SAP RFC function module invoked during processing. Populated by the SAP adapter. |
+| `$tid` | String — Optional | SAP transaction ID associated with the RFC call. |
+| `$action` | String — Optional | SAP action identifier associated with the RFC call. |
+
+> **Note:** The `O_PHOTO_URLS[]` and `O_PHOTO_COUNTS[]` arrays are marked as optional (`field_opt=true`), meaning they may be absent in the response if no data is found for the provided material numbers.
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow Service (svc_type: flow, svc_subtype: default) |
+| Signature Type | java 3.5 |
+| Stateless | Yes |
+| Audit Level | Off (audit_level: off) |
+| Audit on Error | True |
+| Audit on Start | False |
+| Audit on Stop | False |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker | Not configured |
+| HTTP Methods | POST |
+| Caching | No |
+| Prefetch | No |
+| Cache TTL | 15 (seconds, not active — caching disabled) |
+| Pipeline Cleanup | Yes (CLEANUP="true" in flow.xml) |
+| Input Validation | None (svc_in_validator_options: none) |
+| Output Validation | None (svc_out_validator_options: none) |
+| Check Internal ACLs | No |
+| System Service | No |
+| Is Public | No |
+| Pipeline Option | 1 |
+| icontext Policy | $null |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `_post` service is implemented as a single-level webMethods Flow service. The flow structure is straightforward: there are no TRY/CATCH blocks, BRANCH constructs, or REPEAT loops defined within this top-level service. The flow consists of one primary `INVOKE` step wrapping `ManPhotoManagementSystem.process:processURL`, with an `INPUT MAP` step before the invocation to prepare the pipeline and an `OUTPUT MAP` step after the invocation to clean up the pipeline. Pipeline cleanup is enabled globally (`CLEANUP="true"`).
+
+The overall comment on the INVOKE step reads: `--get details from SAP--`, confirming the singular purpose of this flow.
+
+---
+
+### 3.1 Step 1 — INPUT MAP (Pre-Invoke Pipeline Preparation)
+
+**What occurs:**
+Before invoking `processURL`, an `INPUT MAP` step is executed to extract and pass the relevant data from the inbound request document into the format expected by `processURL`.
+
+**Input parameters mapped:**
+
+| Source Pipeline Variable | Target Pipeline Variable | Mapping Type |
+|---|---|---|
+| `/getPhotoURLRequest/I_MATERIALS` (array, type: recref → `ManPhotoManagementSystem.document:getPhotoURLRequest`) | `/I_MATERIALS` (array, IData[]) | MAPCOPY |
+
+**Map source structure:**
+```
+getPhotoURLRequest  [recref: ManPhotoManagementSystem.document:getPhotoURLRequest]
+  └── I_MATERIALS[]
+        └── MATNR  [String]
+```
+
+**Map target structure:**
+```
+I_MATERIALS[]  [IData[]]
+  └── MATNR    [String]
+```
+
+**MAPCOPY directive:**
+```
+FROM: /getPhotoURLRequest;4;0;ManPhotoManagementSystem.document:getPhotoURLRequest/I_MATERIALS;2;1
+TO:   /I_MATERIALS;2;1
+```
+
+**Business logic / conditions:**
+- The map extracts the `I_MATERIALS` array from the wrapper `getPhotoURLRequest` document reference and promotes it to a top-level pipeline variable, as required by `processURL`'s input signature.
+- No transformation or filtering is applied; this is a direct structural copy.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Map Mode | INPUT | Executes before the INVOKE |
+| Validation | $none | No input validation applied |
+| Source Document | getPhotoURLRequest | Document reference (recref) |
+| Source Field | I_MATERIALS[] | Array of MATNR records |
+| Target Field | I_MATERIALS[] | Promoted to top-level pipeline |
+
+---
+
+### 3.2 Step 2 — INVOKE `ManPhotoManagementSystem.process:processURL`
+
+**What service is called:**
+`ManPhotoManagementSystem.process:processURL`
+
+**Comment on invoke step:** `--get details from SAP--`
+
+**Input parameters consumed (from pipeline after Step 1 MAP):**
+
+| Parameter | Source | Notes |
+|---|---|---|
+| `I_MATERIALS[]` | Mapped from `getPhotoURLRequest/I_MATERIALS` in Step 1 | Array of SAP material number records |
+
+**Output variables captured:**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `O_PHOTO_URLS[]` | IData[] (optional) | Photo URL records returned from SAP |
+| `O_PHOTO_COUNTS[]` | IData[] (optional) | Photo count records returned from SAP |
+| `$rfcname` | String | SAP RFC name used in the call |
+| `$tid` | String (optional) | SAP transaction ID |
+| `$action` | String (optional) | SAP action identifier |
+
+**Internal behaviour:**
+`processURL` is responsible for communicating with SAP to retrieve photo URL and photo count data for the supplied material numbers. It internally invokes `processPhoto` as part of its chain. Full detail is documented in Section 5.
+
+**Validation:**
+- `VALIDATE-IN="$none"` — No input validation is applied to the pipeline before the invoke.
+- `VALIDATE-OUT="$none"` — No output validation is applied to the pipeline after the invoke.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Invoked | ManPhotoManagementSystem.process:processURL | Internal process service |
+| Timeout | (empty — not configured) | Uses IS default timeout |
+| Validate-In | $none | No validation |
+| Validate-Out | $none | No validation |
+| Target System | SAP | Via RFC or HTTP adapter |
+
+---
+
+### 3.3 Step 3 — OUTPUT MAP (Post-Invoke Pipeline Cleanup)
+
+**What occurs:**
+After `processURL` returns, an `OUTPUT MAP` step is executed. This step:
+1. Retains the output variables (`O_PHOTO_URLS[]`, `O_PHOTO_COUNTS[]`, `$rfcname`, `$tid`, `$action`) in the pipeline as response fields.
+2. **Deletes** the `getPhotoURLRequest` document from the pipeline using a `MAPDELETE` directive, ensuring the inbound request document does not leak into the outbound response.
+
+**MAPDELETE directive:**
+```
+FIELD: /getPhotoURLRequest;4;0;ManPhotoManagementSystem.document:getPhotoURLRequest
+```
+
+**Pipeline variables retained after OUTPUT MAP:**
+
+| Variable | Retained | Notes |
+|---|---|---|
+| `O_PHOTO_URLS[]` | Yes | Returned to caller in response |
+| `O_PHOTO_COUNTS[]` | Yes | Returned to caller in response |
+| `$rfcname` | Yes | Returned to caller in response |
+| `$tid` | Yes (optional) | Returned to caller in response |
+| `$action` | Yes (optional) | Returned to caller in response |
+| `getPhotoURLRequest` | **Deleted** | Removed via MAPDELETE |
+| `I_MATERIALS[]` | Retained (present in output target) | Present in pipeline as per output map target definition |
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Map Mode | OUTPUT | Executes after the INVOKE |
+| MAPDELETE Target | /getPhotoURLRequest | Inbound request document removed |
+| Purpose | Pipeline cleanup + response shaping | Removes request artefacts from response |
+
+---
+
+# 4. Data Models
+
+## 4.1 `ManPhotoManagementSystem.document:getPhotoURLRequest`
+
+This document type defines the inbound request structure for the `_post` service. It is referenced as a `recref` on the service input signature and carries the list of SAP material numbers for which photo data is to be retrieved.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `I_MATERIALS` | Record Array (IData[]) | IData | Array of material number entries. Corresponds to the SAP input table of materials. |
+| `I_MATERIALS[]/MATNR` | String | — | SAP material number (MATNR). Identifies a single material for photo URL retrieval. |
+
+---
+
+## 4.2 `ManPhotoManagementSystem.document:getPhotoURLResponse`
+
+This document type defines the outbound response structure containing photo URL and photo count data retrieved from SAP. Note that the `_post` service signature uses inline field definitions in its `sig_out` rather than directly referencing this response document type; however, the field structure matches and this document is the canonical response model.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `O_PHOTO_COUNTS` | Record Array (IData[]) — Optional | IData | Array of photo count entries per material. |
+| `O_PHOTO_COUNTS[]/MATNR` | String | — | SAP material number associated with the photo count. |
+| `O_PHOTO_COUNTS[]/PHOTO_COUNT` | Object — Optional | java.lang.Integer | Total number of photos available in SAP for the material. |
+| `O_PHOTO_URLS` | Record Array (IData[]) — Optional | IData | Array of photo URL entries per material. |
+| `O_PHOTO_URLS[]/MATERIAL` | String | — | SAP material number associated with this photo URL entry. |
+| `O_PHOTO_URLS[]/PHOTO_SEQ` | Object | java.lang.Integer | Sequence number of the photo within the material's photo collection. |
+| `O_PHOTO_URLS[]/PHOTO_PURPOSE` | String | — | Intended purpose of the photo (e.g., marketing, technical). |
+| `O_PHOTO_URLS[]/PHOTO_TYPE` | String | — | Classification type of the photo. |
+| `O_PHOTO_URLS[]/PHOTO_URL` | String | — | The URL pointing to the photo resource. |
+| `O_PHOTO_URLS[]/ERDAT` | String | — | SAP creation date of the photo record (ERDAT — Erfassungsdatum). |
+| `O_PHOTO_URLS[]/ERZET` | String | — | SAP creation time of the photo record (ERZET — Erfassungszeit). |
+| `O_PHOTO_URLS[]/AEDAT` | String | — | SAP last change date of the photo record (AEDAT — Änderungsdatum). |
+| `O_PHOTO_URLS[]/AEZEIT` | String | — | SAP last change time of the photo record (AEZEIT — Änderungszeit). |
+
+---
+
+## 4.3 `ManPhotoManagementSystem.document:getNotification`
+
+This document type is defined within the package and is configured as a publishable document (webMethods Broker/Universal Messaging event). It is not directly used in the `_post` call chain but is present in the package and is documented here for completeness.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String | — | The SAP material number associated with the notification event. |
+| `_env` | Record (recref) — Optional | IData | Standard webMethods publish envelope (`pub.publish:envelope`). Contains broker/UM routing metadata. |
+
+**Broker Event Configuration:**
+
+| Property | Value |
+|---|---|
+| Broker Event Type Name | `wm::is::ManPhotoManagementSystem::document::getNotification` |
+| Time To Live | 0 |
+| Storage Type | guaranteed |
+| Client Validation | true |
+| Alias Name | (none) |
+
+---
+
+## 4.4 `ManPhotoManagementSystem.document:barcodeDetailsRequest`
+
+This document type defines a barcode-related request structure present in the package. It is not directly used in the `_post` call chain but is part of the `ManPhotoManagementSystem` package.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String | — | SAP material number associated with the barcode request. |
+| `barCode` | String | — | Barcode value associated with the material. |
+
+---
+
+## 4.5 `ManPhotoManagementSystem.document:barcodeDetailsResponse`
+
+This document type defines a barcode-related response structure present in the package. It is not directly used in the `_post` call chain but is part of the `ManPhotoManagementSystem` package.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `appID` | String — Optional | — | Application identifier associated with the barcode response. |
+| `barcode` | String — Optional | — | Barcode value returned in the response. |
+| `materialNumber` | String — Optional | — | SAP material number returned in the response. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `ManPhotoManagementSystem.process:processURL`
+
+**Package:** `ManPhotoManagementSystem`
+**Service Type:** Flow Service (inferred from call chain context; processes SAP RFC/HTTP request for URL data)
+**Role:** Mid-tier orchestration service. Accepts the material list, communicates with SAP to retrieve photo URL and count data, and invokes `processPhoto` for further photo-level processing.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type / Notes |
+|---|---|---|---|
+| INPUT | `I_MATERIALS` | Record Array (IData[]) | Array of material number records; each entry contains `MATNR` (String). Mapped from `getPhotoURLRequest/I_MATERIALS` by `_post`. |
+| OUTPUT | `O_PHOTO_URLS` | Record Array (IData[]) — Optional | Photo URL records from SAP. Contains `MATERIAL`, `PHOTO_TYPE`, `PHOTO_URL` at minimum (as per `_post` sig_out); full response model includes additional fields per `getPhotoURLResponse`. |
+| OUTPUT | `O_PHOTO_COUNTS` | Record Array (IData[]) — Optional | Photo count records from SAP. Contains `MATNR` (String), `PHOTO_COUNT` (Integer). |
+| OUTPUT | `$rfcname` | String | Name of the SAP RFC function module called. |
+| OUTPUT | `$tid` | String — Optional | SAP transaction ID from the RFC call. |
+| OUTPUT | `$action` | String — Optional | SAP action identifier from the RFC call. |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the `I_MATERIALS[]` array from the `_post` pipeline (promoted from `getPhotoURLRequest/I_MATERIALS` during Step 1 MAP).
+- Constructs and sends a request to the SAP system using the webMethods SAP Adapter (RFC) or an equivalent HTTP/REST call to retrieve photo-related data.
+- The SAP RFC function module name is returned in `$rfcname`, indicating an SAP adapter RFC call pattern.
+- Returns `O_PHOTO_URLS[]` and `O_PHOTO_COUNTS[]` to the pipeline after a successful SAP response.
+- Internally delegates to `ManPhotoManagementSystem.process:processPhoto` for photo-specific data extraction, transformation, or supplementary SAP calls.
+- Populates `$tid` and `$action` as optional SAP transaction context fields.
+- Full internal flow details for `processURL` are not available in the provided source files; the above is derived from the call chain metadata and pipeline signature.
+
+---
+
+## 5.2 `ManPhotoManagementSystem.process:processPhoto`
+
+**Package:** `ManPhotoManagementSystem`
+**Service Type:** Flow Service (inferred; terminal service in the call chain responsible for photo-specific processing)
+**Role:** Terminal processing service invoked by `processURL`. Handles photo-level data retrieval or transformation from SAP.
+
+### 5.2.1 Signature
+
+> **Note:** The explicit signature of `processPhoto` is not available in the provided source files. The following is derived strictly from the call chain metadata (`_post → processURL → processPhoto`) and the overall integration context.
+
+| Direction | Parameter | Type | Document Type / Notes |
+|---|---|---|---|
+| INPUT | (Not defined in provided source) | — | Inferred to accept material or photo context from `processURL` pipeline |
+| OUTPUT | (Not defined in provided source) | — | Inferred to contribute to `O_PHOTO_URLS[]` or `O_PHOTO_COUNTS[]` in pipeline |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Invoked by `ManPhotoManagementSystem.process:processURL` as the final step in the internal call chain.
+- Responsible for photo-specific data retrieval, processing, or population of photo fields within the pipeline.
+- Likely interacts with SAP to retrieve detailed photo attributes (e.g., `PHOTO_SEQ`, `PHOTO_PURPOSE`, `ERDAT`, `ERZET`, `AEDAT`, `AEZEIT`) that form part of the `getPhotoURLResponse` document structure.
+- Full internal flow details for `processPhoto` are not available in the provided source files; the above is derived from the call chain metadata and the canonical response document model (`getPhotoURLResponse`).
+
+---
+
+# 6. Built-in System Services Used
+
+Based on strict analysis of the provided source files (`flow.xml`, `node.ndf`), no `pub.*` or `wm.*` built-in services are explicitly invoked within the `_post` flow itself. The flow consists solely of:
+- One custom INVOKE step (`ManPhotoManagementSystem.process:processURL`)
+- Two MAP steps (INPUT and OUTPUT)
+
+The following built-in webMethods IS infrastructure services are implicitly used by the platform as part of normal flow execution and are noted for completeness:
+
+| Service | Description |
+|---|---|
+| `pub.flow:getLastError` | Implicitly available for error retrieval; not explicitly invoked in this flow. |
+| `pub.publish:envelope` | Referenced as a `recref` field type in the `getNotification` document (`_env` field). Used by the webMethods Broker/Universal Messaging publish infrastructure. |
+| IS HTTP Transport (internal) | webMethods IS inbound HTTP listener deserialises the POST request body and maps it to the `getPhotoURLRequest` pipeline document. Not a callable service but a platform mechanism. |
+| SAP Adapter RFC infrastructure | Implicit platform service used by `processURL` to execute SAP RFC calls. Surfaces `$rfcname`, `$tid`, `$action` output variables in the pipeline. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `getPhotoURLRequest` | Record (recref: `ManPhotoManagementSystem.document:getPhotoURLRequest`) | **Created** — by IS HTTP inbound transport deserialisation of POST request body | Entry into `_post` service (pre-flow) |
+| `getPhotoURLRequest/I_MATERIALS` | Record Array (IData[]) | **Read** — extracted in INPUT MAP | Step 1 — INPUT MAP |
+| `I_MATERIALS` | Record Array (IData[]) | **Created** — promoted to top-level pipeline by MAPCOPY in INPUT MAP | Step 1 — INPUT MAP |
+| `I_MATERIALS[]/MATNR` | String | **Created** — copied as part of `I_MATERIALS` array MAPCOPY | Step 1 — INPUT MAP |
+| `O_PHOTO_URLS` | Record Array (IData[]) — Optional | **Created** — populated by `processURL` (from SAP response) | Step 2 — INVOKE processURL |
+| `O_PHOTO_URLS[]/MATERIAL` | String | **Created** — within `O_PHOTO_URLS` array | Step 2 — INVOKE processURL |
+| `O_PHOTO_URLS[]/PHOTO_TYPE` | String | **Created** — within `O_PHOTO_URLS` array | Step 2 — INVOKE processURL |
+| `O_PHOTO_URLS[]/PHOTO_URL` | String | **Created** — within `O_PHOTO_URLS` array | Step 2 — INVOKE processURL |
+| `O_PHOTO_COUNTS` | Record Array (IData[]) — Optional | **Created** — populated by `processURL` (from SAP response) | Step 2 — INVOKE processURL |
+| `O_PHOTO_COUNTS[]/MATNR` | String | **Created** — within `O_PHOTO_COUNTS` array | Step 2 — INVOKE processURL |
+| `O_PHOTO_COUNTS[]/PHOTO_COUNT` | Object (Integer) | **Created** — within `O_PHOTO_COUNTS` array | Step 2 — INVOKE processURL |
+| `$rfcname` | String | **Created** — populated by SAP adapter within `processURL` | Step 2 — INVOKE processURL |
+| `$tid` | String — Optional | **Created** — populated by SAP adapter within `processURL` | Step 2 — INVOKE processURL |
+| `$action` | String — Optional | **Created** — populated by SAP adapter within `processURL` | Step 2 — INVOKE processURL |
+| `getPhotoURLRequest` | Record | **Deleted** — removed from pipeline by MAPDELETE in OUTPUT MAP | Step 3 — OUTPUT MAP |
+| `I_MATERIALS` | Record Array | **Retained** — present in output map target definition | Step 3 — OUTPUT MAP (retained) |
+| `O_PHOTO_URLS` | Record Array | **Retained** — passed to HTTP response | Step 3 — OUTPUT MAP (retained) |
+| `O_PHOTO_COUNTS` | Record Array | **Retained** — passed to HTTP response | Step 3 — OUTPUT MAP (retained) |
+| `$rfcname` | String | **Retained** — passed to HTTP response | Step 3 — OUTPUT MAP (retained) |
+| `$tid` | String | **Retained** — passed to HTTP response | Step 3 — OUTPUT MAP (retained) |
+| `$action` | String | **Retained** — passed to HTTP response | Step 3 — OUTPUT MAP (retained) |
+
+---
+
+# 8. Error Handling Strategy
+
+No explicit TRY/CATCH, EXIT, or error-handling flow constructs are defined within the `_post` flow service based on the provided `flow.xml`. The service relies on the following implicit and platform-level mechanisms:
+
+## 8.1 Audit on Error (Platform-Level)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception thrown during flow execution (e.g., SAP adapter failure, timeout, invalid input) |
+| Action | webMethods IS runtime automatically audits the error event to the IS audit log |
+| Service Called | Platform audit infrastructure (not a callable service) |
+| Configuration | `auditsettings/onError = true` (node.ndf) |
+| Result / Outcome | Error is recorded in the IS audit log. The exception propagates up the call stack and is returned to the caller as an HTTP error response (typically HTTP 500 with an IS error envelope). |
+
+---
+
+## 8.2 No Retry on Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any invocation failure of `processURL` or downstream services |
+| Action | No retry is attempted |
+| Service Called | N/A |
+| Configuration | `retry_max = 0`, `retry_interval = 0` (node.ndf) |
+| Result / Outcome | The failure is immediately propagated to the caller. No automatic re-invocation occurs. |
+
+---
+
+## 8.3 No Circuit Breaker
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Repeated or sustained failures against the SAP backend |
+| Action | No circuit breaker mechanism is configured |
+| Service Called | N/A |
+| Configuration | Circuit Breaker: not configured |
+| Result / Outcome | All requests are forwarded to SAP regardless of prior failure history. Cascading failures are not protected against at the integration layer. |
+
+---
+
+## 8.4 No Input/Output Validation
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Malformed or missing input fields in the inbound `getPhotoURLRequest` document |
+| Action | No schema validation is performed |
+| Service Called | N/A |
+| Configuration | `svc_in_validator_options = none`, `svc_out_validator_options = none` (node.ndf); `VALIDATE-IN="$none"`, `VALIDATE-OUT="$none"` (flow.xml) |
+| Result / Outcome | Invalid input may propagate to `processURL` and potentially cause an upstream SAP error rather than a clean validation rejection at the IS layer. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 webMethods IS Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `ManPhotoManagementSystem` | Must be deployed and active on the target IS instance |
+| IS Version | webMethods Integration Server supporting flow service version 3.0, java sig 3.5 | Verify compatibility with target IS version during migration |
+| Package Dependencies | `ManPhotoManagementSystem` (self-contained) | No external package dependencies declared in the register metadata |
+| Service Accessibility | `is_public = false` | Service is not publicly listed; must be accessible via IS HTTP transport |
+
+---
+
+## 9.2 HTTP/REST Inbound Endpoint
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Method | POST | Only POST is supported |
+| Content-Type | `application/json` or `application/xml` | As accepted by IS REST descriptor; caller must submit valid `getPhotoURLRequest` body |
+| Endpoint URL Pattern | `http(s)://<IS_HOST>:<IS_PORT>/rest/ManPhotoManagementSystem/service/FetchURL` | Exact URL alias subject to IS REST API descriptor configuration (`svcInvkURLAlias` is empty in node.ndf — default IS REST path applies) |
+| Authentication | As configured on the IS listener/ACL | Not defined in source files; verify IS security configuration |
+| Timeout | Not configured in service | Relies on IS global timeout settings |
+
+**Expected JSON request body:**
+```json
+{
+  "getPhotoURLRequest": {
+    "I_MATERIALS": [
+      { "MATNR": "1000001" },
+      { "MATNR": "1000002" }
+    ]
+  }
+}
+```
+
+**Expected JSON response body (example):**
+```json
+{
+  "O_PHOTO_URLS": [
+    {
+      "MATERIAL": "1000001",
+      "PHOTO_TYPE": "PRIMARY",
+      "PHOTO_URL": "https://sap-server/photos/1000001_primary.jpg"
+    }
+  ],
+  "O_PHOTO_COUNTS": [
+    {
+      "MATNR": "1000001",
+      "PHOTO_COUNT": 3
+    }
+  ],
+  "$rfcname": "Z_GET_PHOTO_URL"
+}
+```
+
+---
+
+## 9.3 SAP Backend Connection
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| SAP Connection Alias | Must be configured in webMethods SAP Adapter | Alias name used by `processURL`; not explicitly specified in provided source files |
+| SAP RFC Function Module | Referenced via `$rfcname` output variable | Exact RFC name determined at runtime; confirm with SAP team |
+| SAP System Type | SAP ERP / S4/HANA (inferred from MATNR, ERDAT, AEDAT field naming conventions) | Verify target SAP system and landscape |
+| SAP Transport | RFC (inferred from `$rfcname`, `$tid`, `$action` SAP adapter output variables) | webMethods SAP Adapter must be installed and licensed |
+| SAP Credentials | Stored in IS SAP Adapter connection alias | Username/password or SNC — not defined in source files |
+| Network Access | IS server must have network connectivity to SAP Application Server | Firewall rules, IP whitelisting required |
+
+---
+
+## 9.4 webMethods Broker / Universal Messaging (for `getNotification` document)
+
+> **Note:** This configuration is relevant to the `getNotification` publishable document in the package, not directly to the `_post` call chain.
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Broker/UM Connectivity | Required if `getNotification` publish/subscribe is active | Event type: `wm::is::ManPhotoManagementSystem::document::getNotification` |
+| Storage Type | Guaranteed | Configured in document definition |
+| Time To Live | 0 (no expiry) | Configured in document definition |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Expose a REST POST endpoint** accepting a JSON request body structured as `{ "I_MATERIALS": [{ "MATNR": "<material_number>" }] }`. The endpoint should map directly to the `getPhotoURLRequest` document model.
+2. **Deserialise the inbound request** and extract the `I_MATERIALS` array from the `getPhotoURLRequest` wrapper document. Promote `I_MATERIALS[]` to a flat, top-level working variable for downstream processing (equivalent to the INPUT MAP MAPCOPY step).
+3. **Implement the `processURL` equivalent** — a service that accepts `I_MATERIALS[]` (array of `MATNR` strings) and communicates with the SAP backend. This service must:
+   - Establish a connection to SAP using the appropriate adapter or API (RFC, BAPI, OData, REST — confirm with SAP team).
+   - Pass the `I_MATERIALS` list to SAP as an input table parameter.
+   - Retrieve SAP output table `O_PHOTO_URLS` and `O_PHOTO_COUNTS`.
+   - Capture the SAP function module name, transaction ID, and action identifier from the adapter response.
+4. **Implement the `processPhoto` equivalent** — a subordinate service invoked by `processURL`. Based on the canonical `getPhotoURLResponse` document, this service likely populates or enriches the `O_PHOTO_URLS` entries with additional fields: `PHOTO_SEQ`, `PHOTO_PURPOSE`, `ERDAT`, `ERZET`, `AEDAT`, `AEZEIT`.
+5. **Assemble the response** — after SAP data retrieval, compose the response object containing `O_PHOTO_URLS[]` and `O_PHOTO_COUNTS[]` arrays per the `getPhotoURLResponse` model.
+6. **Remove the request wrapper document** from the response pipeline (equivalent to the OUTPUT MAP MAPDELETE step) — ensure `getPhotoURLRequest` is not included in the HTTP response body.
+7. **Return the structured response** as an HTTP 200 JSON response body to the calling client.
+8. **Implement error handling** — since the original service has no explicit error handling, implement appropriate HTTP error responses (400 for invalid input, 500 for SAP/backend failures) and logging to replicate the `onError` audit behaviour.
+9. **Configure SAP connectivity** — set up the SAP connection parameters (host, system number, client, credentials) in the target platform's connection/credential store, equivalent to the webMethods SAP Adapter connection alias.
+10. **Set service as stateless** — the replacement service should not maintain session state between calls, consistent with `stateless=yes`.
+
+## 10.2 Key Business Rules
+
+- **Input is an array** — the service must accept one or more material numbers in a single request. Single-material and multi-material requests must both be supported.
+- **MATNR is the key identifier** — all SAP lookups are keyed on the SAP material number field `MATNR`. This field name must be preserved or correctly mapped in the SAP call.
+- **Output arrays are optional** — `O_PHOTO_URLS[]` and `O_PHOTO_COUNTS[]` may be absent (null/empty) in the response if SAP returns no data for the given material numbers. The target platform must handle empty arrays gracefully.
+- **`PHOTO_COUNT` is an integer** — the `PHOTO_COUNT` field in `O_PHOTO_COUNTS[]` is typed as `java.lang.Integer`. Type enforcement must be applied in the replacement platform.
+- **`PHOTO_SEQ` is an integer** — the `PHOTO_SEQ` field in `O_PHOTO_URLS[]` is typed as `java.lang.Integer`. Type enforcement must be applied.
+- **SAP date/time fields are strings** — `ERDAT`, `ERZET`, `AEDAT`, `AEZEIT` are all typed as `String` in the IS document model. No date/time conversion is performed at the IS layer; raw SAP format is returned to the caller.
+- **No input validation is performed** — the original service applies no schema validation on either input or output. If the migration target requires validation, this should be treated as a new requirement.
+- **No retry logic** — the original service does not retry on failure. Any retry logic in the target platform would represent new behaviour.
+- **Request document cleanup** — the `getPhotoURLRequest` wrapper document must not appear in the outbound response. It must be dropped/deleted after input mapping.
+- **Service is not public** — access control should be maintained; the endpoint should not be publicly advertised or discoverable without authentication.
+- **RFC output variables** (`$rfcname`, `$tid`, `$action`) — these SAP adapter metadata fields are present in the response signature. If the target platform does not use an SAP RFC adapter, these fields may be empty or omitted; downstream consumers of this API should be notified of any change.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `ManPhotoManagementSystem.service.FetchURL:_post` | ManPhotoManagementSystem | Top-level flow service (entry point) |
+| `ManPhotoManagementSystem.process:processURL` | ManPhotoManagementSystem | Internal process flow service; invoked by `_post` |
+| `ManPhotoManagementSystem.process:processPhoto` | ManPhotoManagementSystem | Internal process flow service; invoked by `processURL` |
+| `ManPhotoManagementSystem.document:getPhotoURLRequest` | ManPhotoManagementSystem | Input document type (recref) |
+| `ManPhotoManagementSystem.document:getPhotoURLResponse` | ManPhotoManagementSystem | Canonical response document type |
+| `ManPhotoManagementSystem.document:getNotification` | ManPhotoManagementSystem | Publishable document type (Broker/UM) — not in `_post` chain |
+| `ManPhotoManagementSystem.document:barcodeDetailsRequest` | ManPhotoManagementSystem | Request document type — not in `_post` chain |
+| `ManPhotoManagementSystem.document:barcodeDetailsResponse` | ManPhotoManagementSystem | Response document type — not in `_post` chain |
+| `pub.publish:envelope` | WmPublic (IS Built-in) | Referenced in `getNotification` document `_env` field |
+| SAP Adapter | webMethods SAP Adapter (external) | Required for RFC communication with SAP; inferred from `$rfcname`, `$tid`, `$action` |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for interface `INT_00010`. The flow is synchronous: the HTTP client blocks from request submission until the final response is returned. The webMethods IS `_post` service orchestrates the call chain, delegating SAP communication to the internal `processURL` and `processPhoto` services. The SAP backend is the sole external system involved.
+
+```
+HTTP Client          wM IS: _post          wM IS: processURL      wM IS: processPhoto        SAP Backend
+    |                     |                       |                       |                       |
+    |  HTTP POST          |                       |                       |                       |
+    |  /FetchURL          |                       |                       |                       |
+    | ------------------> |                       |                       |                       |
+    |                     |                       |                       |                       |
+    |                     | [INPUT MAP]           |                       |                       |
+    |                     | Extract I_MATERIALS[] |                       |                       |
+    |                     | from getPhotoURL      |                       |                       |
+    |                     | Request wrapper       |                       |                       |
+    |                     |                       |                       |                       |
+    |                     | INVOKE processURL     |                       |                       |
+    |                     | (I_MATERIALS[])       |                       |                       |
+    |                     | --------------------> |                       |                       |
+    |                     |                       |                       |                       |
+    |                     |                       | INVOKE processPhoto   |                       |
+    |                     |                       | ---------------------->                       |
+    |                     |                       |                       |                       |
+    |                     |                       |                       | RFC Call to SAP       |
+    |                     |                       |                       | (I_MATERIALS[])       |
+    |                     |                       |                       | --------------------> |
+    |                     |                       |                       |                       |
+    |                     |                       |                       |   SAP RFC Response    |
+    |                     |                       |                       |   O_PHOTO_URLS[]      |
+    |                     |                       |                       |   O_PHOTO_COUNTS[]    |
+    |                     |                       |                       |   $rfcname, $tid      |
+    |                     |                       |                       | <-------------------- |
+    |                     |                       |                       |                       |
+    |                     |                       | Return photo data     |                       |
+    |                     |                       | <--------------------- |                      |
+    |                     |                       |                       |                       |
+    |                     | Return               |                       |                       |
+    |                     | O_PHOTO_URLS[]        |                       |                       |
+    |                     | O_PHOTO_COUNTS[]      |                       |                       |
+    |                     | $rfcname, $tid,       |                       |                       |
+    |                     | $action               |                       |                       |
+    |                     | <-------------------- |                       |                       |
+    |                     |                       |                       |                       |
+    |                     | [OUTPUT MAP]          |                       |                       |
+    |                     | DELETE getPhotoURL    |                       |                       |
+    |                     | Request from pipeline |                       |                       |
+    |                     |                       |                       |                       |
+    |  HTTP 200 Response  |                       |                       |                       |
+    |  O_PHOTO_URLS[]     |                       |                       |                       |
+    |  O_PHOTO_COUNTS[]   |                       |                       |                       |
+    | <------------------ |                       |                       |                       |
+    |                     |                       |                       |                       |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following ASCII-art tree represents the complete nested flow control structure of the `_post` service as defined in `flow.xml` and `node.ndf`. The flow is a single-level structure with no branching, looping, or TRY/CATCH blocks. Pipeline cleanup (`CLEANUP="true"`) is enabled at the FLOW root level.
+
+```
+FLOW [VERSION=3.0, CLEANUP=true]
+│
+│   Comment: "--get details from SAP--"
+│
+└── INVOKE  ManPhotoManagementSystem.process:processURL
+    │         TIMEOUT      = (not set)
+    │         VALIDATE-IN  = $none
+    │         VALIDATE-OUT = $none
+    │         Comment: "--get details from SAP--"
+    │
+    ├── MAP [MODE=INPUT]
+    │   │
+    │   │   Purpose: Prepare input pipeline for processURL
+    │   │
+    │   ├── MAPTARGET
+    │   │     └── I_MATERIALS[]          [IData[]]
+    │   │           └── MATNR            [String]
+    │   │
+    │   ├── MAPSOURCE
+    │   │     └── getPhotoURLRequest     [recref: ManPhotoManagementSystem.document:getPhotoURLRequest]
+    │   │           └── I_MATERIALS[]
+    │   │                 └── MATNR      [String]
+    │   │
+    │   └── MAPCOPY
+    │         FROM: /getPhotoURLRequest;4;0;ManPhotoManagementSystem.document:getPhotoURLRequest/I_MATERIALS;2;1
+    │         TO:   /I_MATERIALS;2;1
+    │
+    └── MAP [MODE=OUTPUT]
+        │
+        │   Purpose: Clean up pipeline after processURL returns
+        │
+        ├── MAPTARGET
+        │     ├── I_MATERIALS[]          [IData[]]          (retained)
+        │     ├── getPhotoURLRequest     [recref]           (target — to be deleted)
+        │     ├── O_PHOTO_URLS[]         [IData[], optional](retained in response)
+        │     │     ├── MATERIAL         [String]
+        │     │     ├── PHOTO_TYPE       [String]
+        │     │     └── PHOTO_URL        [String]
+        │     ├── O_PHOTO_COUNTS[]       [IData[], optional](retained in response)
+        │     │     ├── MATNR            [String]
+        │     │     └── PHOTO_COUNT      [Integer]
+        │     ├── $rfcname               [String]           (retained in response)
+        │     ├── $tid                   [String, optional] (retained in response)
+        │     └── $action                [String, optional] (retained in response)
+        │
+        ├── MAPSOURCE
+        │     └── (empty — no source fields; pipeline variables retained as-is)
+        │
+        └── MAPDELETE
+              FIELD: /getPhotoURLRequest;4;0;ManPhotoManagementSystem.document:getPhotoURLRequest
+              Purpose: Remove inbound request document from response pipeline
+```
+
+---
+
+*— End of Design Document —*

@@ -1,0 +1,694 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManPhotoManagementSystem.service.Barcode:_get`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00008 |
+| Source Package | ManPhotoManagementSystem |
+| Source Service | _get |
+| Source System | webMethods IS |
+| FQN (Top-Level Service) | ManPhotoManagementSystem.service.Barcode:_get |
+| Protocol(s) | HTTP REST (inbound GET); SAP RFC via WmSAP Adapter (outbound to SAP) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | GET |
+| Internal Call Chain | _get → processBarcode → getBarcodeData → errorHandler |
+| End-to-End Flow Description | SOURCE (ManPhotoManagementSystem): The '_get' service is the top-level entry point. This API is provided to retrieve barcode from SAP. |
+| Developer | Sowmya |
+| Development Date | 12/01/2022 |
+| Developer Comments | This get service fetches barcode data from SAP.(R-400). Delivers data to SAP system via adapter connection. |
+| Target / End Service | ManPhotoManagementSystem.service.Barcode:_get |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManPhotoManagementSystem |
+| Audit Level | off |
+| Retry Max | 0 |
+| Circuit Breaker | Not configured |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration provides a synchronous HTTP REST GET endpoint that allows consuming applications to retrieve barcode data for a given material from the SAP back-end system. The service is part of the **ManPhotoManagementSystem** package, which manages manufacturer photo and material metadata within the enterprise integration landscape.
+
+When a client issues an HTTP GET request supplying a `materialNumber` and/or `barCode` as query or path parameters, webMethods Integration Server accepts the request at the `_get` entry point. The service then delegates processing to the internal `processBarcode` flow service, which constructs a structured `barcodeDetailsRequest` document and forwards it through the `getBarcodeData` service to retrieve barcode information from SAP via the WmSAP Adapter using an RFC (Remote Function Call) connection. Error conditions encountered during processing are routed to the `errorHandler` service.
+
+The returned barcode data — including application ID, barcode value, and material number — is structured according to the `barcodeDetailsResponse` document type and returned synchronously to the calling client. This integration supports requirement **R-400** as recorded in the developer change log.
+
+## 1.2 Service Description from Source
+
+The following is the verbatim developer description text found in the `node.ndf` comment field for `ManPhotoManagementSystem.service.Barcode:_get`:
+
+```
+*** This API is provided to retrieve barcode from SAP.
+
+Developer   Date                Comments
+
+Sowmya      12/01/2022      This get service fetches barcode data from SAP.(R-400)
+```
+
+## 1.3 High-Level Flow Summary
+
+1. **Entry Point — `_get`**: The HTTP GET request is received by webMethods IS. Query parameters `materialNumber` (String) and `barCode` (String) are extracted from the inbound pipeline.
+2. **Input Mapping (before `processBarcode`)**: Pipeline variables `materialNumber` and `barCode` are mapped into the `barcodeDetailsRequest` document structure (fields: `barcodeDetailsRequest/materialNumber` and `barcodeDetailsRequest/barCode`).
+3. **Invoke `processBarcode`**: The service `ManPhotoManagementSystem.process:processBarcode` is called with the populated `barcodeDetailsRequest` document. This service is responsible for orchestrating the SAP data retrieval.
+4. **Internal call to `getBarcodeData`**: Within `processBarcode`, the service `getBarcodeData` is invoked (as declared in the call chain metadata) to execute the outbound SAP RFC call via the WmSAP Adapter and retrieve the barcode information.
+5. **Error Handling via `errorHandler`**: If an exception or error condition is raised at any stage in the chain, the `errorHandler` service is invoked to handle, log, or re-throw the error.
+6. **Output Mapping (after `processBarcode`)**: On successful return, the pipeline variables `materialNumber` and `barCode` are deleted from the top-level pipeline (`MAPDELETE`). The `barcodeDetailsRequest` document remains in the pipeline and the response is returned to the caller.
+7. **Response Returned**: The structured response — conforming to the `barcodeDetailsResponse` document type — is returned synchronously to the HTTP caller.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+The following input parameters are defined in the `sig_in` record of the `_get` service's `node.ndf`:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `materialNumber` | String | The material number used to identify the item for which barcode data is to be retrieved from SAP. |
+| `barCode` | String | The barcode value associated with the material. May be used as an additional filter or lookup key in SAP. |
+
+## 2.2 Output Parameters
+
+The `sig_out` record of the `_get` service's `node.ndf` contains no explicitly declared output fields (`rec_fields` array is empty).
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(None declared in sig_out)* | — | No formal output signature is declared at the top-level `_get` service. The response is constructed and returned via pipeline by the downstream `processBarcode` service. |
+
+> **Note:** Although no formal output signature is declared in `sig_out`, the `barcodeDetailsResponse` document type (fields: `appID`, `barcode`, `materialNumber`) represents the expected response payload populated by the downstream services and returned to the HTTP caller.
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (svc_type: flow, svc_subtype: default) |
+| Signature Type | java 3.5 |
+| Stateless | Yes |
+| Audit Level | Off (`audit_level: off`) |
+| Audit on Error | true (`auditsettings/onError: true`) |
+| Audit on Start | false |
+| Audit on Stop | false |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker | Not configured |
+| HTTP Methods | GET |
+| Caching | No |
+| Prefetch | No |
+| Cache TTL | 15 (seconds, not active — caching disabled) |
+| Pipeline Cleanup | Yes (`CLEANUP="true"` in flow.xml) |
+| Input Validation | None (`svc_in_validator_options: none`) |
+| Output Validation | None (`svc_out_validator_options: none`) |
+| Is Public | false |
+| System Service | No |
+| Check Internal ACLs | No |
+| Pipeline Option | 1 |
+| Icon Context Policy | $null |
+| Origin URI | null |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `_get` service is implemented as a webMethods IS Flow service (VERSION 3.0) with `CLEANUP="true"`, meaning the pipeline is cleaned up after execution. The flow consists of a single top-level `INVOKE` step that calls `ManPhotoManagementSystem.process:processBarcode`, surrounded by an `INPUT` map and an `OUTPUT` map. There are no explicit `TRY/CATCH` or `BRANCH` blocks at the `_get` level; error handling is delegated downstream to `errorHandler` within the `processBarcode` chain. The overall structure is a linear, single-invoke flow with pre- and post-mapping of pipeline variables.
+
+---
+
+### 3.1 Step 1 — INPUT MAP (before processBarcode invocation)
+
+**Purpose:** Transforms inbound flat pipeline variables into the structured `barcodeDetailsRequest` document required by `processBarcode`.
+
+**Mode:** `INPUT`
+
+**Source Fields (from pipeline):**
+
+| Source Variable | Type |
+|---|---|
+| `materialNumber` | String |
+| `barCode` | String |
+
+**Target Fields (into barcodeDetailsRequest):**
+
+| Target Path | Mapped From |
+|---|---|
+| `barcodeDetailsRequest/materialNumber` | `materialNumber` |
+| `barcodeDetailsRequest/barCode` | `barCode` |
+
+**Document Reference:** The target `barcodeDetailsRequest` is typed as `recref` pointing to `ManPhotoManagementSystem.document:barcodeDetailsRequest`.
+
+**Detail Table:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAP MODE | INPUT | Executes before the INVOKE |
+| Target Document | `ManPhotoManagementSystem.document:barcodeDetailsRequest` | Typed record reference |
+| MAPCOPY 1 | `/materialNumber` → `/barcodeDetailsRequest/materialNumber` | Direct string copy |
+| MAPCOPY 2 | `/barCode` → `/barcodeDetailsRequest/barCode` | Direct string copy |
+| Field Dimension | 0 (scalar) | No arrays in this map |
+
+---
+
+### 3.2 Step 2 — INVOKE `ManPhotoManagementSystem.process:processBarcode`
+
+**Purpose:** The core processing step. Delegates all SAP interaction, barcode retrieval, and error handling logic to the `processBarcode` flow service.
+
+**Comment in flow.xml:** `--get barcode details from SAP--`
+
+**Detail Table:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service Called | `ManPhotoManagementSystem.process:processBarcode` | Internal flow service |
+| VALIDATE-IN | `$none` | No input validation enforced at this invocation |
+| VALIDATE-OUT | `$none` | No output validation enforced at this invocation |
+| Timeout | (empty — not set) | Uses default IS timeout |
+| Input Document | `barcodeDetailsRequest` | Populated by the INPUT map in Step 1 |
+| Output | Response variables placed into pipeline by processBarcode | Includes `barcodeDetailsResponse` data |
+| Error Handling | Delegated to `errorHandler` within the processBarcode chain | See Section 8 |
+
+**Sub-chain invoked (from register metadata):**
+
+```
+processBarcode
+    └── getBarcodeData      (SAP RFC outbound call via WmSAP Adapter)
+            └── errorHandler (error/exception handling)
+```
+
+---
+
+### 3.3 Step 3 — OUTPUT MAP (after processBarcode returns)
+
+**Purpose:** Cleans up the pipeline by removing the flat `materialNumber` and `barCode` variables that were originally mapped in Step 1, leaving the structured response document(s) from `processBarcode` in the pipeline for HTTP response serialisation.
+
+**Mode:** `OUTPUT`
+
+**MAPDELETE Operations:**
+
+| Operation | Field Deleted | Notes |
+|---|---|---|
+| MAPDELETE 1 | `/materialNumber` | Removes flat input variable from pipeline |
+| MAPDELETE 2 | `/barCode` | Removes flat input variable from pipeline |
+
+**Fields retained in pipeline post-map (declared in MAPTARGET):**
+
+| Field | Type | Source |
+|---|---|---|
+| `barcodeDetailsRequest` | recref → `ManPhotoManagementSystem.document:barcodeDetailsRequest` | Populated and returned by processBarcode |
+| `materialNumber` | String | Declared in target but deleted by MAPDELETE |
+| `barCode` | String | Declared in target but deleted by MAPDELETE |
+
+**Detail Table:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAP MODE | OUTPUT | Executes after the INVOKE returns |
+| MAPSOURCE | Empty record | No source fields — map is used only for deletions |
+| Net pipeline effect | `materialNumber` and `barCode` removed | `barcodeDetailsRequest` document remains |
+
+---
+
+# 4. Data Models
+
+## 4.1 `ManPhotoManagementSystem.document:barcodeDetailsRequest`
+
+This document type serves as the structured input payload passed to `processBarcode`. It encapsulates the two key lookup fields required to query barcode data from SAP.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String | java.lang.String | The SAP material number used to identify the product for barcode lookup. Nillable. |
+| `barCode` | String | java.lang.String | The barcode value associated with the specified material. Nillable. |
+
+---
+
+## 4.2 `ManPhotoManagementSystem.document:barcodeDetailsResponse`
+
+This document type represents the structured response returned after a successful SAP barcode retrieval. All fields are optional (`field_opt: true`).
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `appID` | String | java.lang.String | Application identifier associated with the barcode record. Optional. |
+| `barcode` | String | java.lang.String | The barcode value retrieved from SAP. Optional. |
+| `materialNumber` | String | java.lang.String | The material number echoed back from SAP. Optional. |
+
+---
+
+## 4.3 `ManPhotoManagementSystem.document:getNotification`
+
+This document type is defined within the package and appears to be used for notification/publish-subscribe purposes (contains a `pub.publish:envelope` reference). It is not directly invoked within the `_get` flow but is part of the package's document inventory.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String | java.lang.String | The material number associated with the notification event. |
+| `_env` | recref → `pub.publish:envelope` | IData | Publish/Subscribe envelope metadata. Optional. |
+
+**Broker Event Configuration:**
+
+| Property | Value |
+|---|---|
+| Broker Event Type Name | `wm::is::ManPhotoManagementSystem::document::getNotification` |
+| Time To Live | 0 |
+| Storage Type | guaranteed |
+| Client Validation | true |
+
+---
+
+## 4.4 `ManPhotoManagementSystem.document:getPhotoURLRequest`
+
+This document type is defined within the package and models the input structure for a SAP RFC call to retrieve photo URLs for a list of materials. Not directly invoked in the `_get` flow but relevant to the broader package functionality.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `I_MATERIALS` | Record[] (array, dim=1) | IData[] | Input table of materials sent to the SAP RFC. |
+| `I_MATERIALS[*].MATNR` | String | java.lang.String | SAP material number (MATNR field). Entry within the I_MATERIALS table. |
+
+---
+
+## 4.5 `ManPhotoManagementSystem.document:getPhotoURLResponse`
+
+This document type models the SAP RFC response containing photo URL data and photo counts per material. Not directly part of the `_get` barcode flow, but part of the package document inventory.
+
+**O_PHOTO_COUNTS (array of records):**
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `O_PHOTO_COUNTS` | Record[] (array, dim=1) | IData[] | Optional. Table of photo counts per material returned from SAP. |
+| `O_PHOTO_COUNTS[*].MATNR` | String | java.lang.String | SAP material number. |
+| `O_PHOTO_COUNTS[*].PHOTO_COUNT` | Object | java.lang.Integer | Count of photos available for the material. |
+
+**O_PHOTO_URLS (array of records):**
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `O_PHOTO_URLS` | Record[] (array, dim=1) | IData[] | Optional. Table of photo URL entries returned from SAP. |
+| `O_PHOTO_URLS[*].MATERIAL` | String | java.lang.String | SAP material identifier. |
+| `O_PHOTO_URLS[*].PHOTO_SEQ` | Object | java.lang.Integer | Sequence number of the photo. |
+| `O_PHOTO_URLS[*].PHOTO_PURPOSE` | String | java.lang.String | Purpose classification of the photo (e.g., main, detail). |
+| `O_PHOTO_URLS[*].PHOTO_TYPE` | String | java.lang.String | Type/format of the photo. |
+| `O_PHOTO_URLS[*].PHOTO_URL` | String | java.lang.String | URL string pointing to the photo resource. |
+| `O_PHOTO_URLS[*].ERDAT` | String | java.lang.String | SAP creation date (ERDAT). |
+| `O_PHOTO_URLS[*].ERZET` | String | java.lang.String | SAP creation time (ERZET). |
+| `O_PHOTO_URLS[*].AEDAT` | String | java.lang.String | SAP last changed date (AEDAT). |
+| `O_PHOTO_URLS[*].AEZEIT` | String | java.lang.String | SAP last changed time (AEZEIT). |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `ManPhotoManagementSystem.process:processBarcode`
+
+**Package:** ManPhotoManagementSystem
+**Service Type:** Flow service (inferred from call chain and input/output document usage)
+**Role:** Orchestration service — receives the `barcodeDetailsRequest` document, coordinates the SAP RFC call via `getBarcodeData`, and returns the populated `barcodeDetailsResponse`. Acts as the primary process layer between the REST entry point and the SAP target system.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| INPUT | `barcodeDetailsRequest` | Record (recref) | `ManPhotoManagementSystem.document:barcodeDetailsRequest` |
+| OUTPUT | `barcodeDetailsResponse` (inferred) | Record (recref) | `ManPhotoManagementSystem.document:barcodeDetailsResponse` |
+
+> **Note:** The full signature of `processBarcode` is inferred from the document types defined in the package and the mapping logic observed in `_get/flow.xml`. The source files for `processBarcode` were not provided directly; the above reflects all available evidence.
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the `barcodeDetailsRequest` document containing `materialNumber` and `barCode`.
+- Invokes `ManPhotoManagementSystem.service.Barcode:getBarcodeData` (or equivalent) to execute an outbound SAP RFC call via the WmSAP Adapter.
+- Passes material/barcode data as input parameters to the SAP RFC function.
+- Receives SAP response and maps it to the `barcodeDetailsResponse` document structure (fields: `appID`, `barcode`, `materialNumber`).
+- On error, invokes `ManPhotoManagementSystem.service.Barcode:errorHandler` (or equivalent) to handle exceptions.
+- Returns the populated response document to the calling `_get` service.
+
+---
+
+## 5.2 `ManPhotoManagementSystem.service.Barcode:getBarcodeData`
+
+**Package:** ManPhotoManagementSystem
+**Service Type:** Flow service / SAP Adapter service (inferred — outbound SAP RFC via WmSAP Adapter)
+**Role:** Executes the outbound call to SAP to retrieve barcode data using the SAP RFC protocol. This service is the integration point with the SAP target system.
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| INPUT | `barcodeDetailsRequest` (inferred) | Record (recref) | `ManPhotoManagementSystem.document:barcodeDetailsRequest` |
+| OUTPUT | `barcodeDetailsResponse` (inferred) | Record (recref) | `ManPhotoManagementSystem.document:barcodeDetailsResponse` |
+
+> **Note:** The full signature of `getBarcodeData` is inferred from the declared call chain and document model. Source files for this service were not provided.
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Receives the structured `barcodeDetailsRequest` with `materialNumber` and/or `barCode`.
+- Connects to the SAP system via the WmSAP Adapter connection alias configured in the IS deployment.
+- Invokes the appropriate SAP RFC function module to retrieve barcode information for the given material.
+- Maps SAP RFC output parameters back to the `barcodeDetailsResponse` document fields: `appID`, `barcode`, `materialNumber`.
+- Returns the populated `barcodeDetailsResponse` to `processBarcode`.
+- Any RFC-level exceptions are propagated upward and handled by `errorHandler`.
+
+---
+
+## 5.3 `ManPhotoManagementSystem.service.Barcode:errorHandler`
+
+**Package:** ManPhotoManagementSystem
+**Service Type:** Flow service (inferred)
+**Role:** Centralised error handling service invoked when exceptions occur anywhere in the `processBarcode → getBarcodeData` call chain.
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| INPUT | `$default` pipeline (error context) | IData | Standard IS error pipeline variables (`$lastError`, `$errorInfo`, etc.) |
+| OUTPUT | Error response / re-throw (inferred) | IData | Structured error response or re-thrown exception |
+
+> **Note:** The full signature of `errorHandler` is inferred from the call chain metadata. Source files were not provided.
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Invoked automatically (or explicitly) when a service in the chain throws an exception.
+- Expected to capture `$lastError` or equivalent IS pipeline error variables.
+- May log error details for audit and diagnostic purposes.
+- May construct a structured error response to return to the HTTP caller (e.g., HTTP error status and message body).
+- May re-throw the exception to propagate it further up the call stack if required.
+- Audit-on-error is enabled at the `_get` service level (`auditsettings/onError: true`), ensuring errors are recorded.
+
+---
+
+# 6. Built-in System Services Used
+
+Based on the flow definitions and document types found in the provided source files, the following built-in webMethods IS platform services are referenced:
+
+| Service | Description |
+|---|---|
+| `pub.publish:envelope` | Standard webMethods publish/subscribe envelope document type. Referenced as `recref` in the `getNotification` document for broker event metadata. Not directly invoked in the `_get` flow but present in the package document model. |
+
+> **Note:** No `pub.*` or `wm.*` services are directly invoked within the `_get/flow.xml` or the immediately observable flow steps. All invoked services are custom package services. The `pub.publish:envelope` reference appears solely as a document type reference within `getNotification`. If additional built-ins are invoked within `processBarcode`, `getBarcodeData`, or `errorHandler`, they would be documented upon review of those services' source files.
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `materialNumber` | String | **Created** — populated from inbound HTTP GET request parameters | Entry into `_get` service (HTTP request binding) |
+| `barCode` | String | **Created** — populated from inbound HTTP GET request parameters | Entry into `_get` service (HTTP request binding) |
+| `barcodeDetailsRequest` | Record (IData) | **Created** — constructed by INPUT MAP copying `materialNumber` and `barCode` into sub-fields | Step 1: INPUT MAP before `processBarcode` INVOKE |
+| `barcodeDetailsRequest/materialNumber` | String | **Set** — value copied from pipeline `materialNumber` | Step 1: MAPCOPY `/materialNumber` → `/barcodeDetailsRequest/materialNumber` |
+| `barcodeDetailsRequest/barCode` | String | **Set** — value copied from pipeline `barCode` | Step 1: MAPCOPY `/barCode` → `/barcodeDetailsRequest/barCode` |
+| `barcodeDetailsRequest` | Record (IData) | **Modified** — processed and potentially enriched by `processBarcode` and its chain | Step 2: INVOKE `processBarcode` |
+| `barcodeDetailsResponse` (inferred) | Record (IData) | **Created** — populated by `processBarcode` / `getBarcodeData` with SAP response data | Step 2: INVOKE `processBarcode` (returned to pipeline) |
+| `materialNumber` | String | **Deleted** — removed from top-level pipeline | Step 3: OUTPUT MAP MAPDELETE `/materialNumber` |
+| `barCode` | String | **Deleted** — removed from top-level pipeline | Step 3: OUTPUT MAP MAPDELETE `/barCode` |
+| `$lastError` | IData (IS built-in) | **Created** — populated by IS runtime if an exception is thrown | Any step — if exception occurs, consumed by `errorHandler` |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Downstream Error Handler — `errorHandler` Service
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any exception or error condition raised within the `processBarcode → getBarcodeData` call chain (e.g., SAP RFC failure, connection timeout, data mapping error) |
+| Action | The `errorHandler` service is explicitly included in the declared internal call chain: `_get → processBarcode → getBarcodeData → errorHandler` |
+| Service Called | `ManPhotoManagementSystem.service.Barcode:errorHandler` (inferred FQN from call chain) |
+| Result / Outcome | Error is captured, potentially logged, and an appropriate error response is constructed and returned to the HTTP caller OR the exception is re-thrown for IS-level handling |
+
+---
+
+## 8.2 Audit-on-Error (IS Platform Level)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception that causes the `_get` service execution to fail |
+| Action | webMethods IS automatically records the audit entry for the service invocation |
+| Service Called | IS platform audit subsystem (not a custom service) |
+| Configuration | `auditsettings/onError: true` in `_get/node.ndf` |
+| Result / Outcome | Error execution is logged to the IS audit log for diagnostic and traceability purposes. `startExecution` and `stopExecution` audit events are not enabled (both `false`), so only error-triggered audit records are generated. |
+
+---
+
+## 8.3 No Input/Output Validation
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Malformed or missing input fields in inbound HTTP request |
+| Action | No formal validation is performed (`svc_in_validator_options: none`, `svc_out_validator_options: none`) |
+| Service Called | None |
+| Result / Outcome | Invalid or missing input fields will not be rejected at the service boundary. Downstream services (`processBarcode`, `getBarcodeData`) must handle null or unexpected values. This represents a potential risk area for migration/rebuild. |
+
+---
+
+## 8.4 No Retry Configuration
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Transient SAP connectivity failure or RFC timeout |
+| Action | No retry is attempted (`retry_max: 0`, `retry_interval: 0`) |
+| Service Called | None |
+| Result / Outcome | A single invocation attempt is made. Any failure is passed immediately to `errorHandler`. No automatic retry resilience is in place. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 SAP WmSAP Adapter Connection Alias
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Adapter Type | WmSAP Adapter | Must be installed and licensed on the target IS instance |
+| Connection Alias | SAP connection alias (exact name not specified in source files) | Must be configured in IS Administrator → Adapters → SAP → Connections |
+| SAP Host | SAP application server hostname or IP | Environment-specific (DEV / QA / PROD) |
+| SAP System Number | SAP system number (e.g., 00) | Obtain from SAP BASIS team |
+| SAP Client | SAP logon client number | Environment-specific |
+| SAP Username | Service account username for RFC calls | Stored in IS connection alias; should use dedicated RFC service user |
+| SAP Password | Service account password | Must be secured; rotate per security policy |
+| RFC Program ID | SAP RFC Program ID (if using registered RFC) | May be required depending on RFC function module type |
+| SAP Language | Logon language (e.g., EN) | Typically EN unless locale-specific |
+
+---
+
+## 9.2 webMethods IS Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `ManPhotoManagementSystem` | Must be deployed and activated on the target IS instance |
+| IS Version Compatibility | webMethods Integration Server (version compatible with flow VERSION 3.0 and java 3.5 signature type) | Verify against target IS version during migration |
+| Package Dependencies | `ManPhotoManagementSystem` only (as declared in register) | No external package dependencies declared beyond WmSAP |
+| WmSAP Package | Must be installed | Required for SAP RFC adapter services invoked in the chain |
+
+---
+
+## 9.3 HTTP REST Endpoint Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Method | GET | Only GET is supported for this endpoint |
+| URL Pattern | Configured via IS URL alias or direct service URL | e.g., `http://{IS_HOST}:{PORT}/rest/ManPhotoManagementSystem/service/Barcode/_get` |
+| Content-Type | Not explicitly defined (REST GET — parameters via query string) | No request body expected for GET |
+| Authentication | IS port-level or service-level ACL (check_internal_acls: no at service level) | Verify port authentication settings in IS Administrator |
+| Input Parameters | Passed as HTTP query parameters: `materialNumber`, `barCode` | Both are String type, nillable |
+
+**Expected HTTP Request Example:**
+```http
+GET /rest/ManPhotoManagementSystem/service/Barcode/_get?materialNumber=MAT12345&barCode=BC98765 HTTP/1.1
+Host: {IS_HOST}:{PORT}
+Accept: application/json
+```
+
+**Expected Response Structure (based on `barcodeDetailsResponse`):**
+```json
+{
+  "appID": "string",
+  "barcode": "string",
+  "materialNumber": "string"
+}
+```
+
+---
+
+## 9.4 Audit and Logging Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Audit Level | Off (service-level) | Only error-triggered audit records are generated (`onError: true`) |
+| IS Audit Log | Must be accessible on target IS instance | Ensure IS audit log storage is configured for error capture |
+| Pipeline Option | 1 | Controls pipeline data captured in audit — verify target IS behaviour |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create inbound REST GET endpoint** — expose an HTTP GET endpoint that accepts `materialNumber` (String) and `barCode` (String) as query parameters.
+2. **Validate input parameters** — implement input validation to check for null/empty `materialNumber` and `barCode` before processing (note: no validation exists in the current implementation; this is a recommended improvement).
+3. **Construct request document** — map the two inbound string parameters (`materialNumber`, `barCode`) into a structured request object equivalent to `barcodeDetailsRequest`.
+4. **Invoke SAP integration layer** — implement an outbound call to SAP (via the target platform's SAP connector) using the SAP RFC protocol to retrieve barcode data for the given material number.
+5. **Map SAP RFC response** — transform the SAP RFC output into the response structure equivalent to `barcodeDetailsResponse` (fields: `appID`, `barcode`, `materialNumber`).
+6. **Implement error handling** — create a centralised error handler that captures SAP connectivity failures, RFC errors, and data mapping exceptions, and returns an appropriate structured error response to the caller.
+7. **Clean up intermediate variables** — remove the intermediate `materialNumber` and `barCode` pipeline variables after the SAP call completes (equivalent to the MAPDELETE operations in the OUTPUT MAP).
+8. **Return structured response** — serialise the `barcodeDetailsResponse` document as the HTTP response body (JSON recommended for REST).
+9. **Enable error-level logging** — configure logging/auditing to capture error events for diagnostic purposes (equivalent to `auditsettings/onError: true`).
+10. **Configure no retry** — implement single-attempt invocation of the SAP layer (no automatic retry); handle single-attempt failures via the error handler.
+
+## 10.2 Key Business Rules
+
+- **R-400**: This service implements requirement R-400 — retrieving barcode data from SAP for a given material number.
+- **Stateless operation**: The service is stateless (`stateless: yes`). No session state should be maintained between calls.
+- **Single-attempt SAP call**: No retry logic is implemented. The SAP call is attempted once only. Failures must be handled by the error handler without retry.
+- **Dual lookup keys**: Both `materialNumber` and `barCode` are accepted as input parameters. Either or both may be supplied (both are nillable — no mandatory constraint is enforced at the service boundary).
+- **No schema validation**: Input and output are not formally validated. The rebuild should consider whether to enforce validation on `materialNumber` as a minimum required field.
+- **Pipeline cleanup**: Intermediate flat variables (`materialNumber`, `barCode`) must be removed from the response pipeline after the SAP call. Only the structured response document should be returned.
+- **Error audit only**: Logging/auditing is only triggered on error. Successful executions are not individually audited.
+- **SAP connectivity via adapter**: The outbound SAP call must use an RFC-capable SAP connector. The `getBarcodeData` service uses the WmSAP Adapter; the equivalent RFC function module name in SAP must be confirmed with the SAP BASIS/development team during migration.
+- **Response fields are optional**: All fields in `barcodeDetailsResponse` (`appID`, `barcode`, `materialNumber`) are declared as optional (`field_opt: true`). The caller must handle partial or empty responses gracefully.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `_get` (top-level service) | ManPhotoManagementSystem | Flow Service — HTTP REST entry point |
+| `processBarcode` | ManPhotoManagementSystem | Flow Service — orchestration process layer |
+| `getBarcodeData` | ManPhotoManagementSystem | Flow/Adapter Service — SAP RFC outbound call |
+| `errorHandler` | ManPhotoManagementSystem | Flow Service — centralised error handler |
+| `barcodeDetailsRequest` | ManPhotoManagementSystem | Document Type — request model |
+| `barcodeDetailsResponse` | ManPhotoManagementSystem | Document Type — response model |
+| `getNotification` | ManPhotoManagementSystem | Document Type — broker notification (not in active flow) |
+| `getPhotoURLRequest` | ManPhotoManagementSystem | Document Type — SAP photo URL request (not in active flow) |
+| `getPhotoURLResponse` | ManPhotoManagementSystem | Document Type — SAP photo URL response (not in active flow) |
+| `pub.publish:envelope` | webMethods IS (built-in) | Document Reference — used in getNotification document only |
+| WmSAP Adapter | WmSAP | Platform adapter — required for SAP RFC outbound connectivity |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for interface `INT_00008`, from the HTTP client initiating the GET request through the webMethods IS service chain to the SAP target system and back.
+
+The flow is fully synchronous and request-response in nature. The HTTP client blocks waiting for a response. All processing occurs within a single IS thread. The SAP RFC call via the WmSAP Adapter is also synchronous (blocking RFC). Error conditions at any stage divert to the `errorHandler` before a response is returned to the caller.
+
+```
+HTTP Client          _get               processBarcode       getBarcodeData       SAP (RFC)         errorHandler
+     |                 |                      |                     |                 |                   |
+     |---GET---------->|                      |                     |                 |                   |
+     |  ?materialNumber|                      |                     |                 |                   |
+     |  &barCode       |                      |                     |                 |                   |
+     |                 |                      |                     |                 |                   |
+     |                 |--[INPUT MAP]-------->|                      |                 |                   |
+     |                 |  materialNumber      |                      |                 |                   |
+     |                 |  barCode             |                      |                 |                   |
+     |                 |  → barcodeDetails-   |                      |                 |                   |
+     |                 |    Request{matNo,    |                      |                 |                   |
+     |                 |    barCode}          |                      |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |--INVOKE processBarcode>                     |                 |                   |
+     |                 |  (barcodeDetailsRequest)                    |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |                      |--INVOKE getBarcodeData>               |                   |
+     |                 |                      |  (materialNumber,    |                 |                   |
+     |                 |                      |   barCode)           |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |                      |                      |--SAP RFC CALL-->|                   |
+     |                 |                      |                      |  (WmSAP Adapter)|                  |
+     |                 |                      |                      |                 |                   |
+     |                 |                      |                      |<--RFC Response--|                   |
+     |                 |                      |                      |  (barcode data) |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |                      |<--barcodeDetailsResponse--------------| (normal path)     |
+     |                 |                      |  (appID, barcode,    |                 |                   |
+     |                 |                      |   materialNumber)    |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |                      |   [ERROR PATH] -------------------------------->|         |
+     |                 |                      |                      |  if RFC/process |   errorHandler    |
+     |                 |                      |                      |  fails          |   captures error  |
+     |                 |                      |<-------------------------------------------------|         |
+     |                 |                      |  error response      |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |<--returns pipeline---|                      |                 |                   |
+     |                 |  (barcodeDetailsResponse or error)          |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |                 |--[OUTPUT MAP]        |                      |                 |                   |
+     |                 |  DELETE materialNumber                      |                 |                   |
+     |                 |  DELETE barCode      |                      |                 |                   |
+     |                 |                      |                      |                 |                   |
+     |<--HTTP Response-|                      |                      |                 |                   |
+     |  200 OK / Error |                      |                      |                 |                   |
+     |  {appID,barcode,|                      |                      |                 |                   |
+     |   materialNumber}                      |                      |                 |                   |
+     |                 |                      |                      |                 |                   |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The complete nested flow structure of `ManPhotoManagementSystem.service.Barcode:_get` is presented below as an indented ASCII-art tree. The flow is a single-level LINEAR flow (no BRANCH, LOOP, or TRY/CATCH blocks at this level) consisting of one INVOKE with two embedded MAP steps. CLEANUP is enabled, meaning the pipeline is cleaned after flow completion.
+
+```
+FLOW [VERSION=3.0, CLEANUP=true]
+│
+│   ── Entry: HTTP GET request received ──
+│   ── Pipeline contains: materialNumber (String), barCode (String) ──
+│
+├── INVOKE  ManPhotoManagementSystem.process:processBarcode
+│   │   COMMENT: "--get barcode details from SAP--"
+│   │   VALIDATE-IN:  $none
+│   │   VALIDATE-OUT: $none
+│   │   TIMEOUT:      (not set)
+│   │
+│   ├── MAP [MODE=INPUT]
+│   │   │   Purpose: Map flat pipeline vars → barcodeDetailsRequest document
+│   │   │
+│   │   ├── MAPTARGET
+│   │   │       barcodeDetailsRequest  [recref]
+│   │   │           → ManPhotoManagementSystem.document:barcodeDetailsRequest
+│   │   │               ├── materialNumber  [String]
+│   │   │               └── barCode         [String]
+│   │   │
+│   │   ├── MAPSOURCE
+│   │   │       materialNumber  [String]  ← from pipeline
+│   │   │       barCode         [String]  ← from pipeline
+│   │   │
+│   │   └── MAPCOPY operations
+│   │           ├── /materialNumber  →  /barcodeDetailsRequest/materialNumber
+│   │           └── /barCode         →  /barcodeDetailsRequest/barCode
+│   │
+│   │   ── INVOKE executes: processBarcode ──
+│   │   ── processBarcode internally calls: ──
+│   │       └── getBarcodeData (SAP RFC via WmSAP Adapter)
+│   │               └── errorHandler (on error/exception)
+│   │
+│   └── MAP [MODE=OUTPUT]
+│       │   Purpose: Remove input vars from pipeline post-invocation
+│       │
+│       ├── MAPTARGET
+│       │       barcodeDetailsRequest  [recref] (retained)
+│       │           → ManPhotoManagementSystem.document:barcodeDetailsRequest
+│       │       materialNumber  [String]  (declared but deleted)
+│       │       barCode         [String]  (declared but deleted)
+│       │
+│       ├── MAPSOURCE
+│       │       (empty — no source fields)
+│       │
+│       └── MAPDELETE operations
+│               ├── DELETE /materialNumber
+│               └── DELETE /barCode
+│
+└── END FLOW
+    ── Pipeline after flow: barcodeDetailsRequest (retained), ──
+    ──   barcodeDetailsResponse (added by processBarcode chain) ──
+    ── materialNumber and barCode: DELETED ──
+    ── CLEANUP executed by IS runtime ──
+```
+
+---
+
+*— End of Design Document —*

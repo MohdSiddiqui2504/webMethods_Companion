@@ -1,0 +1,1062 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** manSapWebPlatformProvider.service:dataLoad
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00015 |
+| Source Package | ManSapWebPlatformProvider |
+| Source Service | dataLoad |
+| Source System | SAP |
+| FQN (Top-Level Service) | manSapWebPlatformProvider.service:dataLoad |
+| Protocol(s) | SAP RFC via WmSAP Adapter (inbound); SAP RFC via WmSAP Adapter (outbound to SAP) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous service — receives input and returns output to the caller |
+| HTTP Methods | N/A |
+| Internal Call Chain | dataLoad → adapterDataLoad → Items |
+| Target / End Service | manSapWebPlatformProvider.service:dataLoad |
+| Target System | SAP |
+| Target Endpoint | jdbc:dataUpdateManheimNZ |
+| Dependent Package(s) | ManSapWebPlatformProvider |
+| Audit Level | Off |
+| Retry Max | 0 |
+| Circuit Breaker | Not configured |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+The `dataLoad` service is the top-level orchestration entry point for a full data load integration between a SAP source system and a Manheim New Zealand (ManheimNZ) web platform database. It receives a large, richly-structured SAP RFC payload (`fullLoadRequestDocument`) containing multiple entity types — including vehicle manufacturers, model families, model series, sales, sellers, items, generic reference data, damage codes, regions, currencies, categories, and auction sale items — and persists this data to the ManheimNZ database via a JDBC adapter stored procedure call.
+
+The integration is invoked synchronously from SAP via the WmSAP Adapter. The service transforms incoming RFC table data into XML strings for each entity type, then passes these XML strings as parameters to the `adapterDataLoad` stored procedure, which performs the actual database insert/update operations. Additionally, the service captures a merged XML snapshot of all payload data as an XML email message for logging and audit purposes.
+
+The service was originally developed to support the Manheim New Zealand web auction platform and has been extended over time to include new entity types (Roles, GenIntColour variants, SaleItemHistory) as the platform evolved.
+
+## 1.2 Service Description from Source
+
+> Added new logic to following elements:
+>
+> 1) Sales
+>
+> 2) Sellers
+>
+> 3) Generic
+>
+> 4) Items
+>
+> History:
+>
+> 07/10/2010 Saroj Buragadad Updated the service.
+>
+> 01/11/2010 Saroj Buragadda Added new Roles, GenIntColour, GenIntColourCat, GenIntColourText services as part of the new upgrade.
+>
+> 25/11/2011 Aditya Nadimpalli Updated service to include Insert into another DB - used nested transactions to allow for the different adapter connections that will be used
+>
+> 4/11/2019 Aaron Chan Siy - added Saleitemhistory and created Stage 2 transaction - 2 LOCAL_TRANSACTION in one transaction block is not allowed.
+
+## 1.3 High-Level Flow Summary
+
+1. **Pipeline Snapshot (Debug):** Invokes `pub.flow:savePipelineToFile` with `fileName = "20140116"` to capture the incoming pipeline to a file for debugging purposes (this step is always executed).
+2. **Pipeline Restore (Disabled):** A disabled `pub.flow:restorePipelineFromFile` step exists for development/replay use but is not active.
+3. **Start Outer Transaction:** Invokes `pub.art.transaction:startTransaction` to begin a JCA/adapter transaction. The returned `transactionName` is extracted and stored as `outerTransactionName` in the pipeline.
+4. **Log Start Message:** Builds a concatenated log message ("WebPlatform Started -- {APPID} -- Start Transaction") via `FmUtilities.string:multiConcat` and emits it via `pub.flow:debugLog` at INFO level.
+5. **Merge Payload to Single Document:** Copies all major entity arrays (MANUFACTURE, FAMILY, CATEGORIES, ITEMS, SALEITEM, etc.) from the pipeline into a typed `manSapWebPlatformProvider.doc:mergedXML` document structure.
+6. **Serialise Merged Document to XML String:** Invokes `pub.xml:documentToXMLString` (with `encode=true`, `enforceLegalXML=true`) to produce `xmlMergedString`, used as the email body.
+7. **Delete Merged Document from Pipeline:** Drops the `merged` document to free memory.
+8. **Initialise Logging Variable:** Sets `operationsPerformed = "Opal Data Load Logging :"`.
+9. **Enter Main TRY Sequence (EXIT-ON=SUCCESS):**
+   - **Enter Inner TRY Sequence (EXIT-ON=FAILURE):**
+     - **Transform Manufacture & Family:**
+       - Invokes `manSapWebPlatformProvider.map:Manufacture` with the `MANUFACTURE` array to produce a typed `Manufacture` document.
+       - Invokes `manSapWebPlatformProvider.map:Family` with the `FAMILY` array to produce a typed `Family` document.
+       - Drops `FAMILY` and `MANUFACTURE` arrays from pipeline.
+     - **Convert Manufacture to XML String:** Invokes `manSapWebPlatformProvider.util:documentToXmlString` on the `Manufacture` document → `xmlManufacture`.
+     - **Convert Family to XML String:** Invokes `manSapWebPlatformProvider.util:documentToXmlString` on the `Family` document → `xmlFamily`.
+     - Drops `Manufacture` and `Family` typed documents.
+   - **Call adapterDataLoad Stored Procedure:** Invokes `manSapWebPlatformProvider.service:adapterDataLoad`, passing `xmlManufacture`, `xmlFamily`, and all remaining entity XML strings (mapped from pipeline) along with `APPID`, `xmlMergedString` (as `xmlEmailMsg`), and `sequence = "Family and Manufacture data"`. Output is captured in `DataUpdateOutput`.
+   - **Drops** `dataLoad` input record, `xmlManufacture`, and `xmlFamily` from pipeline.
+   - **Branch on Return Value:** Evaluates `DataUpdateOutput/@RETURN_VALUE`:
+     - **Case "0" (Success):** Sets `RETURN/TYPE = "S"` in pipeline.
+     - **Default (Failure):** Triggers EXIT with FAILURE signal, message: `"Stored Procedure failed"`.
+10. **Log Operations Performed:** A final standalone MAP sets the `operationsPerformed` and logs final status.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| (root input) | Record Reference (`recref`) | References `manSapWebPlatformProvider.adapters.sap:fullLoadRequestDocument` |
+| FULL_LOAD | String | Full load flag/identifier from SAP RFC |
+| APPLICATION | IData[] | SAP application configuration records (APPID, SYSID, TZONE) |
+| APPID | String (optional) | Application identifier |
+| CATEGORIES | IData[] | Category reference data (APPID, SYSID, CATID) |
+| CATEGORYNAME | IData[] | Category name/description records |
+| CONTACT | IData[] | Contact records |
+| CONTACTDETAILS | IData[] | Contact detail records |
+| COUNTRIES | IData[] | Country reference data |
+| CURRENCYAPP | IData[] | Currency-application mapping |
+| CURRENCY | IData[] | Currency records |
+| CURRENCYTEXT | IData[] | Currency descriptions |
+| DAMAGE | IData[] | Damage code records (SYSID, DAMCODE) |
+| DAMAGETEXT | IData[] | Damage text descriptions |
+| DAMAGECAT | IData[] | Damage-category mappings |
+| DIVISIONNAME | IData[] | Division name records |
+| DIVISIONCATEGORIES | IData[] | Division-category mappings |
+| DIVISIONS | IData[] | Division records (SYSID, DIVID) |
+| FAMILY | IData[] | Model family records (SYSID, MANCODE, FAMCODE) |
+| FAMILYCAT | IData[] | Family-category mappings |
+| FAMILYTEXT | IData[] | Family description records |
+| GENBODY | IData[] | Generic body type records (SYSID, GENBODCODE) |
+| GENBODYTEXT | IData[] | Generic body type descriptions |
+| GENBODYCAT | IData[] | Generic body type-category mappings |
+| GENDELIVERY | IData[] | Generic delivery type records |
+| GENDELIVERYTEXT | IData[] | Delivery type descriptions |
+| GENDELIVERYCAT | IData[] | Delivery type-category mappings |
+| GENDRIVETYPE | IData[] | Drive type records |
+| GENDRIVETYPETEXT | IData[] | Drive type descriptions |
+| GENDRIVETYPECAT | IData[] | Drive type-category mappings |
+| GENEXTCOLOUR | IData[] | External colour records |
+| GENEXTCOLOURTEXT | IData[] | External colour descriptions |
+| GENEXTCOLOURCAT | IData[] | External colour-category mappings |
+| GENFUELTYPE | IData[] | Fuel type records |
+| GENFUELTYPETEXT | IData[] | Fuel type descriptions |
+| GENFUELTYPECAT | IData[] | Fuel type-category mappings |
+| GENGEARBOX | IData[] | Gearbox type records |
+| GENGEARBOXTEXT | IData[] | Gearbox descriptions |
+| GENGEARBOXCAT | IData[] | Gearbox-category mappings |
+| GENINTCOLOUR | IData[] | Interior colour records (SYSID, GENICOLCODE, HEXCOLOUR) |
+| GENINTCOLOURTEXT | IData[] | Interior colour descriptions |
+| GENINTCOLOURCAT | IData[] | Interior colour-category mappings |
+| GENOPTIONS | IData[] | Generic option records |
+| GENOPTIONSTEXT | IData[] | Generic option descriptions |
+| GENOPTIONCAT | IData[] | Generic option-category mappings |
+| GENTRIMMATERIAL | IData[] | Trim material records |
+| GENTRIMMATERIALTEXT | IData[] | Trim material descriptions |
+| GENTRIMMATERIALCAT | IData[] | Trim material-category mappings |
+| GENYEAR | IData[] | Vehicle year records |
+| GENYEARCAT | IData[] | Vehicle year-category mappings |
+| GROUPROLES | IData[] | Group role records |
+| GROUPNAME | IData[] | Group name records |
+| GROUPS | IData[] | Group records |
+| ITEMCONTACT | IData[] | Item-contact associations |
+| ITEMCATEGORIES | IData[] | Item-category associations |
+| ITEMDAMAGE | IData[] | Item damage records (SYSID, ITMID, DAMCODE) |
+| ITEMGENOPTIONS | IData[] | Item generic option associations |
+| ITEMDOCUMENTS | IData[] | Item document records |
+| ITEMIMAGES | IData[] | Item image records |
+| ITEMOPTIONS | IData[] | Item option records |
+| ITEMS | IData[] | Core vehicle item records (ITMID, SELLERID, MANCODE, FAMCODE, SERCODE, VIN, REGNO, etc.) |
+| ITEMREGION | IData[] | Item-region associations |
+| ITEMTEXTS | IData[] | Item text/description records |
+| MANUFACTURE | IData[] | Manufacturer records (SYSID, MANCODE, FRANCHISE) |
+| MANUFACTURETEXT | IData[] | Manufacturer description records |
+| MANUFACTURECAT | IData[] | Manufacturer-category mappings |
+| PLANTDETAIL | IData[] | Plant detail records |
+| PLANTS | IData[] | Plant records |
+| REGIONS | IData[] | Region records |
+| REGIONSAPP | IData[] | Region-application mappings |
+| REGIONSTEXT | IData[] | Region description records |
+| ROLES | IData[] | Role records |
+| SALEAPP | IData[] | Sale-application mappings (SYSID, APPID, SALEID) |
+| SALECONTACT | IData[] | Sale-contact associations |
+| SALEITEM | IData[] | Sale item records (ITMID, SALEID, LOTNO, STARTPRICE, RESPRICE, etc.) |
+| SALEITEMFEES | IData[] | Sale item fee records |
+| SALEITEMHISTORY | IData[] | Sale item history records |
+| SALEROLES | IData[] | Sale role records |
+| SALES | IData[] | Sale records |
+| SALENAME | IData[] | Sale name records |
+| SALETYPE | IData[] | Sale type records |
+| SALETYPETEXT | IData[] | Sale type description records |
+| SELLERCATEGORY | IData[] | Seller-category associations |
+| SELLERCATEGORYNAME | IData[] | Seller category name records |
+| SELLERDETAILS | IData[] | Seller detail records |
+| SELLERPARTNERS | IData[] | Seller partner records |
+| SELLERREGIONS | IData[] | Seller-region associations |
+| SELLERROLES | IData[] | Seller role records |
+| SELLERS | IData[] | Seller records |
+| SERIES | IData[] | Model series records (SYSID, MANCODE, FAMCODE, SERCODE) |
+| SERIESTEXT | IData[] | Model series descriptions |
+| STATES | IData[] | State/territory records |
+| WRITTENOFFSTATUS | IData[] | Written-off status records |
+| WRITTENOFFSTATUSTEXT | IData[] | Written-off status descriptions |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| (root output) | Record Reference (`recref`) | References `manSapWebPlatformProvider.adapters.sap:fullLoadReplyDocument` |
+| RETURN | Record | Return status document |
+| RETURN/TYPE | String | "S" = Success; populated by flow logic after successful stored procedure execution |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow |
+| Service Sub-type | Default |
+| Stateless | No |
+| Audit Level | Off |
+| Audit On Error | True |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker | Not configured |
+| HTTP Methods | N/A |
+| Caching | No |
+| Prefetch | No |
+| Pipeline Cleanup | True (CLEANUP="true" in FLOW element) |
+| Input Validation | None |
+| Output Validation | None |
+| Is Public | False |
+| Check Internal ACLs | No |
+| Pipeline Option | 1 |
+| Template Type | HTML |
+| System Service | No |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `dataLoad` service is structured as a top-level FLOW with `CLEANUP="true"`. The main body consists of: a debug pipeline-save step, a disabled pipeline-restore step, an outer JCA transaction start, a standalone MAP for logging initialisation, and a primary SEQUENCE block (EXIT-ON=SUCCESS) that wraps all the business logic. Within the main SEQUENCE is a nested SEQUENCE (EXIT-ON=FAILURE) that encloses all transformation and database operations. A BRANCH statement evaluates the stored procedure return value and either marks success or exits with failure.
+
+---
+
+### 3.1 Step 1 — Save Pipeline to File (Debug)
+
+**Service called:** `pub.flow:savePipelineToFile`
+
+**Purpose:** Captures the complete incoming pipeline to a file for debugging and replay purposes.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.flow:savePipelineToFile` | webMethods built-in |
+| Input: fileName | `"20140116"` | Hard-coded literal value set by MAPSET |
+| Validate-In | `$none` | |
+| Validate-Out | `$none` | |
+| Disabled | No | Always executes |
+
+---
+
+### 3.2 Step 2 — Restore Pipeline from File (Disabled)
+
+**Service called:** `pub.flow:restorePipelineFromFile`
+
+**Purpose:** Intended for development/replay — restores a previously saved pipeline state. **This step is DISABLED and does not execute in production.**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.flow:restorePipelineFromFile` | webMethods built-in |
+| Input: fileName | `"20140116"` | Same file as save step |
+| Disabled | **Yes** | Not executed |
+
+---
+
+### 3.3 Step 3 — Start Outer Transaction
+
+**Service called:** `pub.art.transaction:startTransaction`
+
+**Purpose:** Begins a JCA adapter transaction for all subsequent database operations. The transaction name is extracted from output and stored in the pipeline for potential rollback/commit use.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.art.transaction:startTransaction` | ART built-in |
+| Validate-In | `$none` | |
+| Validate-Out | `$none` | |
+| Output Mapping | `startTransactionOutput/transactionName` → `outerTransactionName` | Copied via MAPCOPY in OUTPUT MAP |
+| Cleanup | `startTransactionOutput` dropped from pipeline after extraction | MAPDELETE applied |
+
+**Pipeline variables captured:**
+- `outerTransactionName` (String) — the transaction handle for this outer transaction.
+
+---
+
+### 3.4 Step 4 — Build and Log Start Message
+
+**Service called (inline MAP):** `FmUtilities.string:multiConcat` (invoked as MAPINVOKE within a STANDALONE MAP)
+
+**Purpose:** Constructs a log message and emits it to the IS server log at INFO level.
+
+**Log message construction (via MAPSET + MAPCOPY into multiConcat input):**
+
+| Input Param | Value |
+|---|---|
+| inStr1 | `"WebPlatform Started -- "` (literal) |
+| inStr2 | `APPID` (from pipeline) |
+| inStr3 | `" -- Start Transaction"` (literal) |
+| inStr4–inStr10 | (not mapped) |
+
+**Output mapping:** `outStr` → `msgLog`
+
+**Then invokes:** `pub.flow:debugLog`
+
+| Input Param | Value |
+|---|---|
+| message | `msgLog` (from pipeline) |
+| level | `"Info"` (literal) |
+
+---
+
+### 3.5 Step 5 — Merge Payload into Single Document
+
+**Type:** STANDALONE MAP (comment: "Merge data into 1 doc")
+
+**Purpose:** Copies all major entity arrays from the flat SAP RFC pipeline into a structured `manSapWebPlatformProvider.doc:mergedXML` document (`merged`). This is subsequently serialised to a single XML string for use as an email/audit message.
+
+**Key entities copied into `merged` document (partial list):**
+
+| Source Pipeline Variable | Target Path in `merged` |
+|---|---|
+| `FULL_LOAD` | `merged/mergedDoc/FULL_LOAD` |
+| `APPLICATION` | `merged/mergedDoc/APPLICATION` |
+| `CATEGORIES` | `merged/mergedDoc/CATEGORIES` |
+| `CATEGORYNAME` | `merged/mergedDoc/CATEGORYNAME` |
+| `APPID` | `merged/mergedDoc/APPID` |
+| `DAMAGE` | `merged/mergedDoc/DAMAGE` |
+| `DAMAGETEXT` | `merged/mergedDoc/DAMAGETEXT` |
+| `DAMAGECAT` | `merged/mergedDoc/DAMAGECAT` |
+| ... (all entity arrays) | ... |
+| `SALEITEM` | `merged/mergedDoc/SALEITEM` |
+| `SERIES` | `merged/mergedDoc/SERIES` |
+| `SERIESTEXT` | `merged/mergedDoc/SERIESTEXT` |
+
+---
+
+### 3.6 Step 6 — Serialise Merged Document to XML String
+
+**Service called (MAPINVOKE):** `pub.xml:documentToXMLString`
+
+**Purpose:** Converts the `merged` typed document into an XML string (`xmlMergedString`) for use as the email body in the stored procedure call.
+
+| Input Param | Value |
+|---|---|
+| document | `merged` (the mergedXML document) |
+| encode | `"true"` |
+| enforceLegalXML | `"true"` |
+
+**Output:** `xmldata` → `xmlMergedString`
+
+After conversion, the `merged` document is dropped from the pipeline via MAPDELETE.
+
+---
+
+### 3.7 Step 7 — Initialise Operations Log Variable
+
+**Type:** STANDALONE MAP (comment: "StartLogging Info")
+
+**Purpose:** Initialises the `operationsPerformed` pipeline variable.
+
+| Variable | Value |
+|---|---|
+| `operationsPerformed` | `"Opal Data Load Logging :"` |
+
+---
+
+### 3.8 Step 8 — Main Processing SEQUENCE (EXIT-ON=SUCCESS)
+
+Outer wrapper containing all business processing steps. Exits on first success. Comment: "Main".
+
+---
+
+### 3.9 Step 9 — Inner TRY SEQUENCE (EXIT-ON=FAILURE)
+
+Comment: "Try". Contains transformation and database steps. Exits on any failure, which propagates the error upward.
+
+---
+
+### 3.10 Step 10 — Transform Manufacture and Family Data
+
+**Type:** SEQUENCE (EXIT-ON=FAILURE), comment: "Transform and update 'Family' and 'Manufacture' data"
+
+**Sub-step A — Map to XML Document (STANDALONE MAP):**
+
+Copies `MANUFACTURE` array (IData[]) and `FAMILY` array (IData[]) into typed document references:
+- `Manufacture` → `manSapWebPlatformProvider.doc:Manufacture`
+- `Family` → `manSapWebPlatformProvider.doc:Family`
+
+**Sub-step B — Transform Manufacture (MAPINVOKE):** `manSapWebPlatformProvider.map:Manufacture`
+
+| Direction | Parameter | Notes |
+|---|---|---|
+| Input | `MANUFACTURE` (IData[]) | Source array from SAP RFC |
+| Output | `Manufacture` (typed document) | Structured manufacturer document |
+
+**Sub-step C — Transform Family (MAPINVOKE):** `manSapWebPlatformProvider.map:Family`
+
+| Direction | Parameter | Notes |
+|---|---|---|
+| Input | `FAMILY` (IData[]) | Source array from SAP RFC |
+| Output | `Family` (typed document) | Structured family document |
+
+**Sub-step D:** Drops `FAMILY` and `MANUFACTURE` raw arrays from pipeline.
+
+---
+
+### 3.11 Step 11 — Convert Manufacture Document to XML String
+
+**Service called (MAPINVOKE):** `manSapWebPlatformProvider.util:documentToXmlString`
+
+| Input | Value |
+|---|---|
+| document | `Manufacture` (typed doc) |
+
+**Output:** `xmldata` → `xmlManufacture`
+
+Drops `Manufacture` typed document from pipeline.
+
+---
+
+### 3.12 Step 12 — Convert Family Document to XML String
+
+**Service called (MAPINVOKE):** `manSapWebPlatformProvider.util:documentToXmlString`
+
+| Input | Value |
+|---|---|
+| document | `Family` (typed doc) |
+
+**Output:** `xmldata` → `xmlFamily`
+
+Drops `Family` typed document from pipeline.
+
+---
+
+### 3.13 Step 13 — Invoke adapterDataLoad Stored Procedure
+
+**Service called:** `manSapWebPlatformProvider.service:adapterDataLoad`
+
+**Comment:** "Family"
+
+**Purpose:** Calls the database stored procedure via JDBC adapter, passing all entity data as XML strings. This is the core data persistence step.
+
+**Input mapping (dataLoad record fields):**
+
+| Parameter Name | Source | Notes |
+|---|---|---|
+| `@ManufactureXml` | `xmlManufacture` | Transformed manufacture XML |
+| `@FamilyXml` | `xmlFamily` | Transformed family XML |
+| `@appID` | `APPID` | Application identifier from RFC |
+| `xmlEmailMsg` | `xmlMergedString` | Full merged XML for audit/email |
+| `sequence` | `"Family and Manufacture data"` | Hard-coded descriptor |
+| `@SeriesXml` | (not mapped — null) | Passed as null |
+| `@CurrencyXml` | (not mapped — null) | Passed as null |
+| `@SaleTypeXml` | (not mapped — null) | Passed as null |
+| `@SellersXml` | (not mapped — null) | Passed as null |
+| `@WrittenOffStatusXml` | (not mapped — null) | Passed as null |
+| `@CategoriesXml` | (not mapped — null) | Passed as null |
+| ... (all other @Xml params) | (not mapped — null) | See full signature in Section 5.2 |
+
+**Output captured:** `DataUpdateOutput` (record containing `@RETURN_VALUE`)
+
+**Post-invoke cleanup:** `dataLoad` input record, `xmlManufacture`, and `xmlFamily` are dropped from the pipeline.
+
+---
+
+### 3.14 Step 14 — Branch on Stored Procedure Return Value
+
+**Type:** BRANCH with SWITCH on `/DataUpdateOutput/@RETURN_VALUE`
+
+| Case | Action |
+|---|---|
+| `"0"` (Success) | SEQUENCE (EXIT-ON=FAILURE): sets `RETURN/TYPE = "S"` via MAPSET |
+| `$default` (Any other value) | EXIT from `$parent` with SIGNAL=FAILURE, message: `"Stored Procedure failed"` |
+
+This controls the reply document TYPE field returned to the SAP caller.
+
+---
+
+# 4. Data Models
+
+## 4.1 manSapWebPlatformProvider.adapters.sap:fullLoadRequestDocument
+
+Input document type from SAP RFC. Contains all entity arrays listed in Section 2.1. Key fields by entity:
+
+| Field Name | Type | Description |
+|---|---|---|
+| FULL_LOAD | String | Load type indicator |
+| APPID | String | Application identifier |
+| APPLICATION[].APPID | String | Application ID |
+| APPLICATION[].SYSID | String | SAP system ID |
+| APPLICATION[].TZONE | String | Timezone |
+| MANUFACTURE[].SYSID | String | SAP system ID |
+| MANUFACTURE[].MANCODE | String | Manufacturer code |
+| MANUFACTURE[].FRANCHISE | String | Franchise flag |
+| FAMILY[].SYSID | String | SAP system ID |
+| FAMILY[].MANCODE | String | Manufacturer code |
+| FAMILY[].FAMCODE | String | Family code |
+| SERIES[].SYSID | String | SAP system ID |
+| SERIES[].MANCODE | String | Manufacturer code |
+| SERIES[].FAMCODE | String | Family code |
+| SERIES[].SERCODE | String | Series code |
+| SERIESTEXT[].SERDES | String | Series description |
+| SERIESTEXT[].IMGURL | String | Image URL |
+| ITEMS[].ITMID | String | Item/vehicle identifier |
+| ITEMS[].SELLERID | String | Seller identifier |
+| ITEMS[].MANCODE | String | Manufacturer code |
+| ITEMS[].FAMCODE | String | Family code |
+| ITEMS[].SERCODE | String | Series code |
+| ITEMS[].VIN | String | Vehicle identification number |
+| ITEMS[].REGNO | String | Registration number |
+| ITEMS[].REGEXPDATE | String | Registration expiry date |
+| ITEMS[].BUILDYEAR | String | Build year |
+| ITEMS[].BUILDMONTH | String | Build month |
+| ITEMS[].ODOMETER | String | Odometer reading |
+| ITEMS[].ODOMETERUNIT | String | Odometer unit |
+| ITEMS[].GENBODCODE | String | Generic body code |
+| ITEMS[].GENGEACODE | String | Generic gearbox code |
+| ITEMS[].GENDRVCODE | String | Generic drive type code |
+| ITEMS[].GENFUECODE | String | Generic fuel type code |
+| ITEMS[].GENDELCODE | String | Generic delivery code |
+| ITEMS[].GENECOLCODE | String | Generic external colour code |
+| ITEMS[].GENICOLCODE | String | (derived) Interior colour code |
+| ITEMS[].GENMATCODE | String | Generic trim material code |
+| ITEMS[].CYLNUM | String | Cylinder count |
+| ITEMS[].ENGCAP | String | Engine capacity |
+| ITEMS[].ENGPWR | String | Engine power |
+| ITEMS[].ITMSTATUS | String | Item status |
+| ITEMS[].WOVRID | String | Written-off vehicle register ID |
+| ITEMS[].BARCODE | String | Barcode |
+| ITEMS[].VEH_GRADE_RATING | String | Vehicle grade rating |
+| ITEMS[].CRASH_RATING | String | Crash safety rating |
+| SALEITEM[].SALEID | String | Sale identifier |
+| SALEITEM[].ITMID | String | Item identifier |
+| SALEITEM[].LOTNO | String | Lot number |
+| SALEITEM[].SALERESULT | String | Sale result code |
+| SALEITEM[].STARTPRICE | String | Starting/opening price |
+| SALEITEM[].RESPRICE | String | Reserve price |
+| SALEITEM[].DISPLAYPRICE | String | Display price |
+| SALEITEM[].PRICETYPE | String | Price type |
+| SALEITEM[].BIDINC | String | Bid increment |
+| SALEITEM[].BIDWINDOW | Integer | Bid window (seconds) |
+| SALEITEM[].SIMULCASTAVAIL | String | Simulcast availability flag |
+| SALEITEMHISTORY[].ITMID | String | Item identifier (history) |
+| SALEITEMHISTORY[].SALEID | String | Sale identifier (history) |
+| DAMAGE[].SYSID | String | SAP system ID |
+| DAMAGE[].DAMCODE | String | Damage code |
+| DAMAGETEXT[].DAMDES | String | Damage description |
+| GENINTCOLOUR[].GENICOLCODE | String | Interior colour code |
+| GENINTCOLOUR[].HEXCOLOUR | String | Hex colour value |
+| SALES[].SALEID | String | Sale ID |
+| SELLERS[].SELLERID | String | Seller ID |
+| GROUPS[].GRPID | String | (inferred) Group ID |
+| ROLES[].ROLEID | String | (inferred) Role ID |
+
+## 4.2 manSapWebPlatformProvider.adapters.sap:fullLoadReplyDocument
+
+Output/reply document type returned to SAP caller.
+
+| Field Name | Type | Description |
+|---|---|---|
+| RETURN | Record | Return status container |
+| RETURN/TYPE | String | "S" = Success; populated on successful SP execution |
+
+## 4.3 manSapWebPlatformProvider.doc:Manufacture
+
+Typed document for transformed manufacturer data, produced by `manSapWebPlatformProvider.map:Manufacture`.
+
+| Field Name | Type | Description |
+|---|---|---|
+| (root) | Document | Manufacture document container |
+| MANUFACTURE[] | IData[] | Transformed manufacturer records |
+| MANUFACTURE[].SYSID | String | SAP system ID |
+| MANUFACTURE[].MANCODE | String | Manufacturer code |
+| MANUFACTURE[].FRANCHISE | String | Franchise flag |
+
+## 4.4 manSapWebPlatformProvider.doc:Family
+
+Typed document for transformed model family data, produced by `manSapWebPlatformProvider.map:Family`.
+
+| Field Name | Type | Description |
+|---|---|---|
+| (root) | Document | Family document container |
+| FAMILY[] | IData[] | Transformed model family records |
+| FAMILY[].SYSID | String | SAP system ID |
+| FAMILY[].MANCODE | String | Manufacturer code |
+| FAMILY[].FAMCODE | String | Family code |
+
+## 4.5 manSapWebPlatformProvider.doc:mergedXML
+
+Typed document used as a container to merge all payload entities into a single serialisable structure for audit/email purposes.
+
+| Field Name | Type | Description |
+|---|---|---|
+| mergedDoc | Record | Root container |
+| mergedDoc/FULL_LOAD | String | Full load flag |
+| mergedDoc/APPID | String | Application ID |
+| mergedDoc/APPLICATION | IData[] | Application records |
+| mergedDoc/CATEGORIES | IData[] | Category records |
+| mergedDoc/CATEGORYNAME | IData[] | Category name records |
+| mergedDoc/DAMAGE | IData[] | Damage records |
+| mergedDoc/DAMAGETEXT | IData[] | Damage text records |
+| mergedDoc/DAMAGECAT | IData[] | Damage category records |
+| mergedDoc/DIVISIONNAME | IData[] | Division name records |
+| mergedDoc/DIVISIONCATEGORIES | IData[] | Division category records |
+| mergedDoc/FAMILY | IData[] | Family records |
+| mergedDoc/FAMILYCAT | IData[] | Family category records |
+| mergedDoc/FAMILYTEXT | IData[] | Family text records |
+| mergedDoc/GENBODY | IData[] | Generic body records |
+| mergedDoc/GENBODYCAT | IData[] | Generic body category records |
+| mergedDoc/GENDELIVERY | IData[] | Generic delivery records |
+| mergedDoc/GENDELIVERYTEXT | IData[] | Generic delivery text records |
+| mergedDoc/GENDELIVERYCAT | IData[] | Generic delivery category records |
+| mergedDoc/GENDRIVETYPE | IData[] | Drive type records |
+| mergedDoc/GENEXTCOLOUR | IData[] | External colour records |
+| mergedDoc/GENDRIVETYPECAT | IData[] | Drive type category records |
+| mergedDoc/GENEXTCOLOURTEXT | IData[] | External colour text records |
+| mergedDoc/GENEXTCOLOURCAT | IData[] | External colour category records |
+| mergedDoc/GENFUELTYPE | IData[] | Fuel type records |
+| mergedDoc/GENINTCOLOUR | IData[] | Interior colour records |
+| mergedDoc/GENGEARBOXCAT | IData[] | Gearbox category records |
+| mergedDoc/GENINTCOLOURTEXT | IData[] | Interior colour text records |
+| mergedDoc/GENINTCOLOURCAT | IData[] | Interior colour category records |
+| mergedDoc/GENOPTIONCAT | IData[] | Option category records |
+| mergedDoc/ITEMDAMAGE | IData[] | Item damage records |
+| mergedDoc/ITEMCATEGORIES | IData[] | Item category records |
+| mergedDoc/ITEMGENOPTIONS | IData[] | Item generic option records |
+| mergedDoc/ITEMIMAGES | IData[] | Item image records |
+| mergedDoc/ITEMOPTIONS | IData[] | Item option records |
+| mergedDoc/ITEMS | IData[] | Vehicle item records |
+| mergedDoc/ITEMREGION | IData[] | Item region records |
+| mergedDoc/MANUFACTURE | IData[] | Manufacturer records |
+| mergedDoc/ITEMTEXTS | IData[] | Item text records |
+| mergedDoc/MANUFACTURETEXT | IData[] | Manufacturer text records |
+| mergedDoc/MANUFACTURECAT | IData[] | Manufacturer category records |
+| mergedDoc/SALEAPP | IData[] | Sale application records |
+| mergedDoc/SALECONTACT | IData[] | Sale contact records |
+| mergedDoc/SALEITEM | IData[] | Sale item records |
+| mergedDoc/SERIESTEXT | IData[] | Series text records |
+| mergedDoc/SERIES | IData[] | Series records |
+
+## 4.6 manSapWebPlatformProvider.doc:adapterDataLoad
+
+Input document type for the `adapterDataLoad` JDBC adapter service. Contains all XML string parameters for the stored procedure.
+
+| Field Name | Type | Description |
+|---|---|---|
+| dataLoad | Record (closed) | Stored procedure parameter container |
+| dataLoad/@ManufactureXml | String | Manufacturer data as XML |
+| dataLoad/@FamilyXml | String | Family data as XML |
+| dataLoad/@SeriesXml | String | Series data as XML |
+| dataLoad/@CurrencyXml | String | Currency data as XML |
+| dataLoad/@SellerCategoryXml | String | Seller category data as XML |
+| dataLoad/@ApplicationXml | String | Application data as XML |
+| dataLoad/@DivisionsXml | String | Divisions data as XML |
+| dataLoad/@GenBodyXml | String | Generic body data as XML |
+| dataLoad/@GenDeliveryXml | String | Generic delivery data as XML |
+| dataLoad/@GenDriveTypeXml | String | Drive type data as XML |
+| dataLoad/@GenExtColourXml | String | External colour data as XML |
+| dataLoad/@GenFuelTypeXml | String | Fuel type data as XML |
+| dataLoad/@GenGearboxXml | String | Gearbox data as XML |
+| dataLoad/@GenTrimMaterialXml | String | Trim material data as XML |
+| dataLoad/@GenYearXml | String | Year data as XML |
+| dataLoad/@RegionsXml | String | Regions data as XML |
+| dataLoad/@SaleTypeXml | String | Sale type data as XML |
+| dataLoad/@SellersXml | String | Sellers data as XML |
+| dataLoad/@WrittenOffStatusXml | String | Written-off status data as XML |
+| dataLoad/@CategoriesXml | String | Categories data as XML |
+| dataLoad/@ContactXml | String | Contact data as XML |
+| dataLoad/@CurrencyAppXml | String | Currency-application data as XML |
+| dataLoad/@DamageXml | String | Damage data as XML |
+| dataLoad/@GenOptionsXml | String | Generic options data as XML |
+| dataLoad/@ItemsXml | String | Items data as XML |
+| dataLoad/@RegionAppXml | String | Region-application data as XML |
+| dataLoad/@SalesXml | String | Sales data as XML |
+| dataLoad/@CategoryNameXml | String | Category name data as XML |
+| dataLoad/@ContactDetailsXml | String | Contact details data as XML |
+| dataLoad/@CurrencyTextXml | String | Currency text data as XML |
+| dataLoad/@DamageCatXml | String | Damage category data as XML |
+| dataLoad/@DamageTextXml | String | Damage text data as XML |
+| dataLoad/@DivisionCategoriesXml | String | Division categories data as XML |
+| dataLoad/@DivisionNameXml | String | Division name data as XML |
+| dataLoad/@FamilyCatXml | String | Family category data as XML |
+| dataLoad/@FamilyTextXml | String | Family text data as XML |
+| dataLoad/@GenBodyCatXml | String | Generic body category data as XML |
+| dataLoad/@GenBodyTextXml | String | Generic body text data as XML |
+| dataLoad/@GenDeliveryCatXml | String | Generic delivery category data as XML |
+| dataLoad/@GenDeliveryTextXml | String | Generic delivery text data as XML |
+| dataLoad/@GenDriveTypeCatXml | String | Drive type category data as XML |
+| dataLoad/@GenDriveTypeTextXml | String | Drive type text data as XML |
+| dataLoad/@GenExtColourCatXml | String | External colour category data as XML |
+| dataLoad/@GenExtColourTextXml | String | External colour text data as XML |
+| dataLoad/@GenFuelTypeCatXml | String | Fuel type category data as XML |
+| dataLoad/@GenFuelTypeTextXml | String | Fuel type text data as XML |
+| dataLoad/@GenGearboxCatXml | String | Gearbox category data as XML |
+| dataLoad/@GenGearboxTextXml | String | Gearbox text data as XML |
+| dataLoad/@GenOptionCatXml | String | Option category data as XML |
+| dataLoad/@GenOptionsTextXml | String | Options text data as XML |
+| dataLoad/@GenTrimMaterialCatXml | String | Trim material category data as XML |
+| dataLoad/@GenTrimMaterialTextXml | String | Trim material text data as XML |
+| dataLoad/@GenYearCatXml | String | Year category data as XML |
+| dataLoad/@GroupsXml | String | Groups data as XML |
+| dataLoad/@GroupRolesXml | String | Group roles data as XML |
+| dataLoad/@ItemCategoriesXml | String | Item categories data as XML |
+| dataLoad/@ItemContactXml | String | Item contact data as XML |
+| dataLoad/@ItemDamageXml | String | Item damage data as XML |
+| dataLoad/@ItemDocumentsXml | String | Item documents data as XML |
+| dataLoad/@ItemGenOptionsXml | String | Item generic options data as XML |
+| dataLoad/@ItemImagesXml | String | Item images data as XML |
+| dataLoad/@ItemOptionsXml | String | Item options data as XML |
+| dataLoad/@ItemRegionXml | String | Item region data as XML |
+| dataLoad/@ItemTextsXml | String | Item texts data as XML |
+| dataLoad/@ManufactureCatXml | String | Manufacturer category data as XML |
+| dataLoad/@ManufactureTextXml | String | Manufacturer text data as XML |
+| dataLoad/@RegionTextXml | String | Region text data as XML |
+| dataLoad/@SaleAppXml | String | Sale application data as XML |
+| dataLoad/@SaleContactXml | String | Sale contact data as XML |
+| dataLoad/@SaleItemXml | String | Sale item data as XML |
+| dataLoad/@SaleNameXml | String | Sale name data as XML |
+| dataLoad/@SaleRolesXml | String | Sale roles data as XML |
+| dataLoad/@SaleTypeTextXml | String | Sale type text data as XML |
+| dataLoad/@SellerCategoryNameXml | String | Seller category name data as XML |
+| dataLoad/@SellerDetailsXml | String | Seller details data as XML |
+| dataLoad/@SellerPartnersXml | String | Seller partners data as XML |
+| dataLoad/@SellerRegionsXml | String | Seller regions data as XML |
+| dataLoad/@SellerRolesXml | String | Seller roles data as XML |
+| dataLoad/@SeriesTextXml | String | Series text data as XML |
+| dataLoad/@WrittenOffStatusTextXml | String | Written-off status text data as XML |
+| dataLoad/@GenIntColourXml | String | Interior colour data as XML |
+| dataLoad/@GenIntColourCatXml | String | Interior colour category data as XML |
+| dataLoad/@GenIntColourTextXml | String | Interior colour text data as XML |
+| dataLoad/@RolesXml | String | Roles data as XML |
+| dataLoad/@SaleItemFeesXml | String | Sale item fees data as XML |
+| dataLoad/@GroupNameXml | String | Group name data as XML |
+| dataLoad/@CountriesXml | String | Countries data as XML |
+| dataLoad/@StatesXml | String | States data as XML |
+| dataLoad/@PlantsXml | String | Plants data as XML |
+| dataLoad/@PlantDetailsXml | String | Plant details data as XML |
+| dataLoad/@appID | String | Application identifier |
+| dataLoad/$connectionName | String (optional) | JDBC connection name override |
+| dataLoad/sequence | String | Descriptor string for this SP call |
+| dataLoad/xmlEmailMsg | String (optional) | Merged XML payload for audit email |
+| dataLoad/@SaleItemHistoryXml | String | Sale item history data as XML |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 ManSapWebPlatformProvider — manSapWebPlatformProvider.map:Manufacture
+
+**Package:** ManSapWebPlatformProvider
+**Service Type:** Mapping service (Map document)
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | MANUFACTURE | IData[] | Array of manufacturer records from SAP RFC |
+| Output | Manufacture | Document | `manSapWebPlatformProvider.doc:Manufacture` |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the raw `MANUFACTURE` IData array from the SAP RFC pipeline.
+- Transforms/maps the array into the typed `manSapWebPlatformProvider.doc:Manufacture` document structure.
+- Ensures field alignment between SAP RFC table format (SYSID, MANCODE, FRANCHISE) and the typed IS document.
+- Returns the typed document for subsequent XML serialisation.
+
+---
+
+## 5.2 ManSapWebPlatformProvider — manSapWebPlatformProvider.map:Family
+
+**Package:** ManSapWebPlatformProvider
+**Service Type:** Mapping service (Map document)
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | FAMILY | IData[] | Array of model family records from SAP RFC |
+| Output | Family | Document | `manSapWebPlatformProvider.doc:Family` |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Receives the raw `FAMILY` IData array from the SAP RFC pipeline.
+- Transforms/maps the array into the typed `manSapWebPlatformProvider.doc:Family` document structure.
+- Ensures field alignment between SAP RFC table format (SYSID, MANCODE, FAMCODE) and the typed IS document.
+- Returns the typed document for subsequent XML serialisation.
+
+---
+
+## 5.3 ManSapWebPlatformProvider — manSapWebPlatformProvider.util:documentToXmlString
+
+**Package:** ManSapWebPlatformProvider
+**Service Type:** Java service or Flow utility
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Notes |
+|---|---|---|---|
+| Input | document | Record | Any IS document/IData to serialise |
+| Output | xmldata | String | XML string representation of the document |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Accepts an arbitrary IS document/IData structure.
+- Serialises it to an XML string representation.
+- Functionally equivalent to `pub.xml:documentToXMLString` but is a package-local utility, potentially with custom encoding or formatting behaviour specific to ManheimNZ requirements.
+- Returns `xmldata` as a String.
+
+---
+
+## 5.4 ManSapWebPlatformProvider — manSapWebPlatformProvider.service:adapterDataLoad
+
+**Package:** ManSapWebPlatformProvider
+**Service Type:** Adapter Service (JDBC — Stored Procedure)
+
+### 5.4.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | dataLoad | Record | `manSapWebPlatformProvider.doc:adapterDataLoad` |
+| Input | dataLoad/@ManufactureXml | String | Manufacturer XML |
+| Input | dataLoad/@FamilyXml | String | Family XML |
+| Input | dataLoad/@appID | String | Application ID |
+| Input | dataLoad/xmlEmailMsg | String | Merged audit XML |
+| Input | dataLoad/sequence | String | Sequence descriptor |
+| Input | dataLoad/@SaleItemHistoryXml | String | Sale item history XML |
+| Input | (all other @*Xml params) | String | Entity-specific XML strings |
+| Input | dataLoad/$connectionName | String (opt) | JDBC connection override |
+| Output | DataUpdateOutput | Record | SP return values |
+| Output | DataUpdateOutput/@RETURN_VALUE | String | Stored procedure return code (0=success) |
+
+### 5.4.2 Implementation Notes / Internal Flow Steps
+
+- Invokes a JDBC adapter stored procedure against the `jdbc:dataUpdateManheimNZ` connection.
+- The stored procedure (`adapterDataLoad` or similar) accepts individual XML strings as named parameters (prefixed with `@`).
+- Each `@*Xml` parameter carries the complete data for one entity type, serialised as XML.
+- The stored procedure parses each XML string and performs the appropriate INSERT/UPDATE/DELETE operations on the ManheimNZ database.
+- Returns `@RETURN_VALUE` of `0` to indicate success; any non-zero value indicates failure.
+- The `sequence` parameter (`"Family and Manufacture data"`) provides a descriptor for logging within the stored procedure.
+- The `xmlEmailMsg` parameter carries the full merged payload for audit email generation within the stored procedure or downstream database trigger.
+- Connects to the JDBC adapter connection `jdbc:dataUpdateManheimNZ`.
+
+---
+
+## 5.5 FmUtilities — FmUtilities.string:multiConcat
+
+**Package:** FmUtilities
+**Service Type:** Java service (string utility)
+
+### 5.5.1 Signature
+
+| Direction | Parameter | Type | Notes |
+|---|---|---|---|
+| Input | inStr1–inStr10 | String | Up to 10 string segments to concatenate |
+| Output | outStr | String | Concatenated result string |
+
+### 5.5.2 Implementation Notes / Internal Flow Steps
+
+- Concatenates up to 10 string input parameters (`inStr1` through `inStr10`) into a single output string `outStr`.
+- Null/empty inputs are treated as empty strings (no separator inserted).
+- Used in `dataLoad` to build the log message: `"WebPlatform Started -- {APPID} -- Start Transaction"`.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:savePipelineToFile` | Serialises the entire current pipeline to a named file for debug/replay purposes |
+| `pub.flow:restorePipelineFromFile` | Restores a previously saved pipeline from a file (disabled in this flow) |
+| `pub.art.transaction:startTransaction` | Initiates a JCA/ART adapter transaction, returning a transaction name handle |
+| `pub.flow:debugLog` | Emits a message to the Integration Server server log at a specified severity level |
+| `pub.xml:documentToXMLString` | Converts an IS document (IData) to an XML string with configurable encoding and legal-XML enforcement |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `fileName` | String | Created | Step 1 — Set by MAPSET to `"20140116"` for `pub.flow:savePipelineToFile` |
+| `outerTransactionName` | String | Created | Step 3 — Extracted from `startTransactionOutput/transactionName` |
+| `startTransactionOutput` | Record | Created then Deleted | Step 3 — Created by `startTransaction`, dropped by MAPDELETE immediately after extraction |
+| `msgLog` | String | Created | Step 4 — Output of `FmUtilities.string:multiConcat` (`outStr` → `msgLog`) |
+| `merged` | Document (mergedXML) | Created then Deleted | Step 5 — Created by MAP, deleted by MAPDELETE after Step 6 |
+| `xmlMergedString` | String | Created | Step 6 — Output of `pub.xml:documentToXMLString` (`xmldata` → `xmlMergedString`) |
+| `operationsPerformed` | String | Created | Step 7 — Initialised to `"Opal Data Load Logging :"` |
+| `Manufacture` | Document (typed) | Created then Deleted | Step 10 — Created by `manSapWebPlatformProvider.map:Manufacture`, dropped after Step 11 |
+| `Family` | Document (typed) | Created then Deleted | Step 10 — Created by `manSapWebPlatformProvider.map:Family`, dropped after Step 12 |
+| `MANUFACTURE` | IData[] | Modified (Deleted) | Step 10 — Input from SAP RFC, dropped from pipeline after mapping |
+| `FAMILY` | IData[] | Modified (Deleted) | Step 10 — Input from SAP RFC, dropped from pipeline after mapping |
+| `xmlManufacture` | String | Created then Deleted | Step 11 — Created from `Manufacture` doc serialisation, dropped after Step 13 |
+| `xmlFamily` | String | Created then Deleted | Step 12 — Created from `Family` doc serialisation, dropped after Step 13 |
+| `dataLoad` | Record | Created then Deleted | Step 13 — Created as input to `adapterDataLoad`, dropped after service call |
+| `DataUpdateOutput` | Record | Created | Step 13 — Output of `adapterDataLoad` stored procedure |
+| `DataUpdateOutput/@RETURN_VALUE` | String | Created | Step 13 — Return code from stored procedure, evaluated in Branch |
+| `RETURN` | Record | Created | Step 14 — Created in SUCCESS branch, populated with `TYPE="S"` |
+| `RETURN/TYPE` | String | Created | Step 14 — Set to `"S"` on successful SP execution |
+| All RFC entity arrays (`ITEMS`, `SALES`, etc.) | IData[] | Present throughout | Input from SAP RFC, present in pipeline but not explicitly dropped in documented steps |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Stored Procedure Non-Zero Return Value
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `DataUpdateOutput/@RETURN_VALUE` is any value other than `"0"` after `adapterDataLoad` completes |
+| Action | EXIT statement fires with `SIGNAL=FAILURE` |
+| Service Called | N/A — EXIT is a flow control statement |
+| Failure Message | `"Stored Procedure failed"` |
+| Result/Outcome | The SEQUENCE block exits with failure; the error propagates to the SAP RFC caller via the WmSAP adapter; no RETURN/TYPE is set to "S" |
+
+## 8.2 Inner Sequence Failure Propagation
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service invocation within the inner SEQUENCE (EXIT-ON=FAILURE) throws an exception or returns a failure signal |
+| Action | Inner SEQUENCE exits on FAILURE; error propagates to the outer SEQUENCE |
+| Service Called | Varies — could be any of: `startTransaction`, `map:Manufacture`, `map:Family`, `util:documentToXmlString`, `adapterDataLoad` |
+| Result/Outcome | Outer SEQUENCE (EXIT-ON=SUCCESS) also exits; error is returned to the SAP RFC caller; transaction is implicitly not committed |
+
+## 8.3 Audit Logging on Error
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception during service execution |
+| Action | `auditsettings/onError=true` configured in node.ndf causes IS to log the error to the audit log |
+| Service Called | IS internal audit logging framework |
+| Result/Outcome | Error event is recorded in the IS audit log with pipeline state at time of failure |
+
+## 8.4 Transaction Boundary on Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any failure after `pub.art.transaction:startTransaction` is called |
+| Action | The outer transaction is started but no explicit `commitTransaction` or `rollbackTransaction` is present in the documented flow steps |
+| Service Called | N/A (no explicit rollback invoked) |
+| Result/Outcome | The ART transaction behaviour on exception is governed by the WmSAP Adapter and JDBC Adapter session management configuration; the CLEANUP="true" on the FLOW element may affect pipeline cleanup but does not guarantee transaction rollback |
+| **Risk** | **No explicit rollback is invoked on failure — verify adapter transaction settings to ensure atomicity** |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 JDBC Adapter Connection — ManheimNZ Database
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Connection Alias | `jdbc:dataUpdateManheimNZ` | Must be configured in WmJDBCAdapter |
+| Database Type | SQL Server or Oracle (TBC) | Supports stored procedures with XML parameters |
+| JDBC URL | `jdbc:<driver>://<host>:<port>/<database>` | Environment-specific |
+| Username | Database service account | Must have EXECUTE permission on SP |
+| Password | Encrypted in IS server config | Use IS password store |
+| Connection Pool Min | Minimum 1 | Recommend 2–5 for production |
+| Connection Pool Max | Environment-specific | Size based on expected RFC concurrency |
+| Transaction Type | `LOCAL_TRANSACTION` | Required; flow uses `pub.art.transaction:startTransaction` |
+
+## 9.2 WmSAP Adapter — RFC Listener
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| SAP System ID | SAP source system SID | From SAP landscape |
+| SAP Client | SAP client number | Environment-specific (DEV/QA/PROD) |
+| SAP Host | SAP application server hostname/IP | Environment-specific |
+| SAP System Number | SAP instance number | e.g., `00` |
+| RFC Program ID | RFC destination registered program ID | Must match SAP SM59 configuration |
+| Logon User | SAP RFC technical user | Needs `S_RFC` and data authorisations |
+| Logon Password | SAP RFC user password | Encrypted in IS |
+| Adapter Connection | Must be active and enabled | Monitor via IS Admin → Adapters → WmSAP |
+
+## 9.3 Package Dependencies
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| ManSapWebPlatformProvider | Must be installed and enabled | Primary package |
+| FmUtilities | Must be installed and enabled | Provides `FmUtilities.string:multiConcat` |
+| WmSAP | Installed, licensed, enabled | SAP RFC adapter |
+| WmJDBCAdapter | Installed, licensed, enabled | JDBC adapter for database |
+| WmART | Installed and enabled | Base adapter framework |
+
+## 9.4 Debug File Path Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Pipeline save fileName | `"20140116"` (hard-coded) | File written to IS default pipeline save directory |
+| IS Pipeline Save Directory | Must be writable by IS process | Configure in IS if non-default |
+| Disk Space | Sufficient for pipeline snapshots | Can be large given RFC payload size; consider disabling in production |
+
+**Expected RFC input format (abbreviated example):**
+
+```xml
+<fullLoadRequestDocument>
+  <FULL_LOAD>X</FULL_LOAD>
+  <APPID>MANHEIM_NZ</APPID>
+  <MANUFACTURE>
+    <row>
+      <SYSID>NZP</SYSID>
+      <MANCODE>TOYOTA</MANCODE>
+      <FRANCHISE>Y</FRANCHISE>
+    </row>
+  </MANUFACTURE>
+  <FAMILY>
+    <row>
+      <SYSID>NZP</SYSID>
+      <MANCODE>TOYOTA</MANCODE>
+      <FAMCODE>CAMRY</FAMCODE>
+    </row>
+  </FAMILY>
+  <ITEMS>
+    <row>
+      <ITMID>ITM001</ITMID>
+      <VIN>JT2BF22K1W0123456</VIN>
+      <REGNO>ABC123</REGNO>
+      <MANCODE>TOYOTA</MANCODE>
+      <FAMCODE>CAMRY</FAMCODE>
+      <SERCODE>V6</SERCODE>
+    </row>
+  </ITEMS>
+  ...
+</fullLoadRequestDocument>
+```
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Expose an inbound RFC-capable endpoint** to receive the `fullLoadRequestDocument` payload from SAP. In a modern platform, this may be implemented as a REST or SOAP endpoint with an RFC-to-HTTP bridge, or directly via SAP JCo/RFC SDK.
+2. **Extract and validate the full payload** — the input contains approximately 75+ entity arrays; implement robust null/empty handling for all of them.
+3. **Begin a database transaction** before any write operations.
+4. **Transform the `MANUFACTURE` array** into the internal data structure required by the target database stored procedure or ORM layer.
+5. **Transform the `FAMILY` array** into the internal data structure.
+6. **Serialise each entity array to XML** (or JSON, or direct parameter binding depending on the target SP/ORM approach) for the stored procedure call.
+7. **Serialise the complete merged payload** to a single XML/JSON string for audit logging purposes.
+8. **Call the stored procedure** (`adapterDataLoad` equivalent) passing all entity XML strings as named parameters, the application ID, and the merged payload for email/audit.
+9. **Evaluate the stored procedure return value** — `0` = success; any other value = failure.
+10. **On success:** set the reply document `RETURN/TYPE = "S"` and commit the transaction.
+11. **On failure:** roll back the transaction, log the error, and return an appropriate error response to the SAP caller.
+12. **Implement structured logging** at the start and end of processing, including the APPID and a transaction descriptor.
+13. **Implement audit capture** — save the incoming pipeline/payload to a file or audit store for replay/debugging capability.
+14. **Handle the 2-transaction constraint** — note the original comment states "2 LOCAL_TRANSACTION in one transaction block is not allowed"; if the new platform uses separate connections for different entity groups, ensure transactions are managed independently.
+
+## 10.2 Key Business Rules
+
+- **APPID is mandatory** — the application identifier must be extracted from the SAP RFC payload and passed through to the stored procedure as `@appID`.
+- **Full load semantics** — this is a full data load (not delta); the stored procedure is expected to handle replace/upsert logic for all entities.
+- **Entity transformation** — `MANUFACTURE` and `FAMILY` arrays must be transformed through dedicated mapping logic before serialisation; other entity arrays are passed as-is (direct serialisation of SAP RFC table format to XML).
+- **Stored procedure return value `0` = success** — any non-zero return value must be treated as a hard failure with transaction rollback.
+- **Transaction isolation** — the outer JCA transaction must encompass all entity inserts; partial writes are not acceptable.
+- **SALEITEMHISTORY is a late addition** — added 4/11/2019; must be included in any rebuild as a first-class entity type.
+- **GenIntColour, GenIntColourCat, GenIntColourText** were added in November 2010 upgrade — these interior colour variants must be handled as distinct entity types.
+- **Roles** were added in November 2010 — must be included as a separate entity (not to be confused with SALEROLES or SELLERROLES).
+- **Merged XML for audit** — the complete payload must be serialised to a single XML string and passed to the stored procedure as `xmlEmailMsg` for downstream email notification/audit trail.
+- **Pipeline cleanup** — after XML strings are generated, the corresponding typed documents must be freed from memory to prevent pipeline bloat given the large payload size.
+- **`sequence` parameter** — the value `"Family and Manufacture data"` is passed to the SP to identify which logical batch of data is being processed; preserve this descriptor in any rebuild.
+- **Debug pipeline save** — the flow saves the pipeline to file `"20140116"` on every invocation; in production this should be made configurable or disabled to avoid disk space issues.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type/Notes |
+|---|---|---|
+| `dataLoad` | ManSapWebPlatformProvider | Top-level orchestration flow service |
+| `adapterDataLoad` | ManSapWebPlatformProvider | JDBC adapter service (stored procedure) |
+| `map:Manufacture` | ManSapWebPlatformProvider | Document mapping

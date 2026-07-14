@@ -1,0 +1,812 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00014 |
+| Source Package | ManRegCustRealTimeSAPConsumer |
+| Source Service | getEquifaxVerification |
+| Source System | SAP |
+| FQN (Top-Level Service) | ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification |
+| Protocol(s) | SAP RFC via WmSAP Adapter (inbound) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous service — receives input and returns output to the caller |
+| HTTP Methods | N/A |
+| Internal Call Chain | getEquifaxVerification → queryVeda → verifyIdentity |
+| End-to-End Flow Description | SOURCE (ManRegCustRealTimeSAPConsumer): The 'getEquifaxVerification' service is the top-level entry point. Sends request to HTTP/REST endpoint. INTERNAL CHAIN: getEquifaxVerification → queryVeda → verifyIdentity. TARGET SYSTEM: SAP |
+| Target / End Service | ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification |
+| Target System | Salesforce |
+| Target Endpoint | http://vedaxml.com/vxml2/idmatrix-v4-0.xsd |
+| Dependent Package(s) | ManIdentityServices, ManRegCustRealTimeProvider, ManRegCustRealTimeSAPConsumer |
+| Audit Level | (not set / off) |
+| Retry Max | (not set / 0) |
+| Circuit Breaker | (not set) |
+| Author | Murali Krishna Kolli |
+| Change Date | 01/06/2022 |
+| Change Number | RFC****** |
+| Change Description | Mapped CARDNUMBER to the service input |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration provides a real-time Equifax identity verification capability invoked synchronously from SAP. When a customer registration event is initiated in SAP, the SAP system calls this webMethods Integration Server service via an inbound RFC function module call. The service accepts customer identity details (personal information and driver's licence details), routes the request through the internal webMethods call chain to query the Veda/Equifax identity verification service at `http://vedaxml.com/vxml2/idmatrix-v4-0.xsd`, and returns a structured verification outcome back to SAP.
+
+The primary business objective is to verify a customer's identity at the point of registration using Equifax's IDMatrix service (formerly operated under the Veda brand in Australia). The verification result — comprising an outcome code, a points score, a message identifier, and a verification URL — is returned to SAP in a structured RFC reply document so that downstream SAP business logic can determine whether the customer's identity has been successfully established to the required standard.
+
+The flow also includes a country-code normalisation step: when SAP supplies the country code `AU`, the service translates this to the three-character ISO code `AUS` before forwarding to the Veda service. This ensures compatibility between the SAP two-character representation and the downstream XML schema expectation.
+
+The verification type is statically set to `DL` (Driver's Licence) in all cases, indicating that this specific integration path covers driver's licence-based identity verification. The response is bifurcated based on whether the verification was successful (`true`) or unsuccessful (`false`), and in each case a SAP-compatible `RETURN` structure is populated with appropriate type, ID, number, and message fields.
+
+## 1.2 Service Description from Source
+
+The following is the verbatim developer comment recorded in the `node.ndf` file for the `getEquifaxVerification` service:
+
+```
+*****************************************************************************************
+
+Author: Murali Krishna Kolli
+
+User: murali.kolli
+
+Date :01/06/2022
+
+Change Number: RFC******
+
+Change Description: Mapped  CARDNUMBER to the service input.
+
+******************************************************************************************
+```
+
+The following is the verbatim developer comment recorded in the `node.ndf` file for the `inputQueryVeda` document type:
+
+```
+*****************************************************************************************
+
+Author: Murali Krishna Kolli
+
+User: murali.kolli
+
+Date :31/05/2022
+
+Change Number: RFC******
+
+Change Description: An additional field "cardNumber" been included as part of driver's
+license details document
+
+******************************************************************************************
+```
+
+## 1.3 High-Level Flow Summary
+
+1. **SAP RFC Invocation** — SAP calls `getEquifaxVerification` via the WmSAP Adapter, passing an `EQUIFAX_INPUT` record containing customer identity and driver's licence fields, including `EQUIFAX_GUID`, `LASTNAME`, `FIRSTNAME`, `OTHERGIVENAME`, `DATEOFBIRTH`, `COUNTRYCODE`, `STATECODE`, `LICENSENUMBER`, and `CARDNUMBER`.
+2. **Debug Log (Entry)** — `pub.flow:debugLog` is invoked at `Info` level; the function label `Get Equifax Verification (SAP)` is set as a static value, and `DATEOFBIRTH` from the incoming payload is mapped to the `message` field for diagnostic traceability.
+3. **Country Code Normalisation (BRANCH on COUNTRYCODE)** — A `BRANCH` evaluates `EQUIFAX_INPUT/COUNTRYCODE`. If the value equals `AU`, the standalone `MAP` named `AU` overwrites `EQUIFAX_INPUT/COUNTRYCODE` with the value `AUS` to align with the three-character ISO format required by the downstream Veda service.
+4. **Invoke `queryVeda`** — `ManRegCustRealTimeProvider.service:queryVeda` is invoked. An input `MAP` transforms the `EQUIFAX_INPUT` flat fields into the canonical `vedaInput` document (`ManRegCustRealTimeProvider.doc:inputQueryVeda`), mapping: `EQUIFAX_GUID → enquiryId`, `LASTNAME → individualDetails/lastName`, `FIRSTNAME → individualDetails/firstName`, `OTHERGIVENAME → individualDetails/otherGiveName`, `DATEOFBIRTH → individualDetails/dateOfBirth`, `COUNTRYCODE → driversLicenseDetails/countryCode`, `STATECODE → driversLicenseDetails/stateCode`, `LICENSENUMBER → driversLicenseDetails/licenseNumber`, `CARDNUMBER → driversLicenseDetails/cardNumber`. `verificationType` is statically set to the string array `["DL"]`. An output `MAP` deletes `EQUIFAX_INPUT` from the pipeline after the call.
+5. **Output Mapping — Veda to EQUIFAX_OUTPUT** — A standalone `MAP` reads the `vedaOutput` document (`ManRegCustRealTimeProvider.doc:outputQueryVeda`) and maps: `verificationOutput/messageId → EQUIFAX_OUTPUT/EQUIFAX_GUID`, `verificationOutput/overallOutcome → EQUIFAX_OUTPUT/EQUIFAX_OUTCOME`, `verificationOutput/totalPoints → EQUIFAX_OUTPUT/EQUIFAX_POINTS`, `verificationOutput/verificationURL → EQUIFAX_OUTPUT/EQUIFAX_URL`. A `MAPINVOKE` to `FmSystem.Services:result` is also present within this standalone map step.
+6. **Result Evaluation (BRANCH on `vedaOutput/return/result`)** — A second `BRANCH` evaluates the boolean result field within `vedaOutput/return/result`.
+   - **Branch `true` (Success)** — A standalone `MAP` sets `RETURN/TYPE = "S"`, `RETURN/ID = "ZZ"`, `RETURN/NUMBER = "000"`, and maps `vedaOutput/return/message → RETURN/MESSAGE`.
+   - **Branch `false` (Failure)** — A standalone `MAP` sets `RETURN/TYPE = "E"`, `RETURN/ID = "ZZ"`, `RETURN/NUMBER = "000"`, and maps `vedaOutput/return/message → RETURN/MESSAGE`.
+7. **RFC Reply to SAP** — The flow completes and the pipeline, containing `EQUIFAX_OUTPUT` and `RETURN`, is serialised back into the `fmEquifaxRFCReplyDocument` RFC reply structure and returned synchronously to the calling SAP system.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+The service input signature references the document type `ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCRequestDocument`. Based on the flow's pipeline source mappings, this document exposes the following fields under `EQUIFAX_INPUT`:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `EQUIFAX_INPUT` | Record (IData) | Top-level container for all Equifax verification request fields |
+| `EQUIFAX_INPUT/EQUIFAX_GUID` | String | Unique identifier for the Equifax enquiry; maps to `enquiryId` in the Veda request |
+| `EQUIFAX_INPUT/LASTNAME` | String | Customer's last name; maps to `individualDetails/lastName` |
+| `EQUIFAX_INPUT/FIRSTNAME` | String | Customer's first name; maps to `individualDetails/firstName` |
+| `EQUIFAX_INPUT/OTHERGIVENAME` | String | Customer's other given name(s); maps to `individualDetails/otherGiveName` |
+| `EQUIFAX_INPUT/DATEOFBIRTH` | String | Customer's date of birth; maps to `individualDetails/dateOfBirth` |
+| `EQUIFAX_INPUT/COUNTRYCODE` | String | Country code (e.g. `AU`); normalised to `AUS` if value is `AU`; maps to `driversLicenseDetails/countryCode` |
+| `EQUIFAX_INPUT/STATECODE` | String | Australian state code; maps to `driversLicenseDetails/stateCode` |
+| `EQUIFAX_INPUT/LICENSENUMBER` | String | Driver's licence number; maps to `driversLicenseDetails/licenseNumber` |
+| `EQUIFAX_INPUT/CARDNUMBER` | String | Driver's licence card number (added RFC******); maps to `driversLicenseDetails/cardNumber` |
+
+## 2.2 Output Parameters
+
+The service output signature references the document type `ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCReplyDocument`. Based on the flow's pipeline target mappings, this document exposes:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `EQUIFAX_OUTPUT` | Record (IData) | Container for verification result fields returned to SAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_GUID` | String | Echo of the enquiry message ID from the Veda response (`verificationOutput/messageId`) |
+| `EQUIFAX_OUTPUT/EQUIFAX_OUTCOME` | String | Overall verification outcome from Veda (`verificationOutput/overallOutcome`) |
+| `EQUIFAX_OUTPUT/EQUIFAX_POINTS` | String | Identity verification points score (`verificationOutput/totalPoints`) |
+| `EQUIFAX_OUTPUT/EQUIFAX_URL` | String | URL reference from the Veda verification response (`verificationOutput/verificationURL`) |
+| `RETURN` | Record (IData) | SAP-standard return structure indicating success or error |
+| `RETURN/TYPE` | String | SAP message type: `S` (Success) or `E` (Error) |
+| `RETURN/ID` | String | SAP message class identifier; statically set to `ZZ` |
+| `RETURN/NUMBER` | String | SAP message number; statically set to `000` |
+| `RETURN/MESSAGE` | String | Descriptive message text sourced from `vedaOutput/return/message` |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow Service |
+| Service Subtype | default |
+| Signature Type | java 3.5 |
+| Stateless | yes |
+| Audit Level | off |
+| auditoption | 0 |
+| Audit on Start Execution | false |
+| Audit on Stop Execution | false |
+| Audit on Error | true |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker | Not configured |
+| HTTP Methods | N/A (SAP RFC inbound; not HTTP-exposed) |
+| Caching | no |
+| Prefetch | no |
+| Cache TTL | 15 |
+| Pipeline Cleanup | true (CLEANUP="true" in flow.xml) |
+| Input Validation | none |
+| Output Validation | none |
+| Check Internal ACLs | no |
+| System Service | no |
+| Is Public | false |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `getEquifaxVerification` service is implemented as a flat webMethods Flow (`FLOW VERSION="3.0"`) with `CLEANUP="true"` enabled, ensuring the pipeline is cleaned of non-signature variables on completion. The flow does not use an explicit TRY/CATCH or SEQUENCE wrapper; all steps execute as a linear sequence at the root level of the flow with two BRANCH constructs providing conditional routing. The internal structure consists of: one INVOKE to a debug logger, one BRANCH for country code normalisation, one INVOKE to the downstream Veda query service (with both input and output MAPs), one standalone MAP for Veda output to EQUIFAX_OUTPUT transformation, and one BRANCH for SAP RETURN structure population based on the verification result boolean.
+
+---
+
+### 3.1 Step 1 — Debug Log (Entry Trace)
+
+**Service Called:** `pub.flow:debugLog`
+
+**Purpose:** Emits a diagnostic log entry at service entry point, capturing the inbound date of birth value for traceability.
+
+**Input Mapping (MAP MODE="INPUT"):**
+
+| Target Field | Source / Value | Notes |
+|---|---|---|
+| `function` | Static: `"Get Equifax Verification (SAP)"` | Set via MAPSET; identifies the service in log output |
+| `level` | Static: `"Info"` | Set via MAPSET; log severity level |
+| `message` | `EQUIFAX_INPUT/DATEOFBIRTH` | Copied from pipeline via MAPCOPY; used as log message body |
+
+**Output Variables Captured:** None (debug log produces no pipeline output consumed downstream).
+
+**Business Logic:** This is a diagnostic/observability step only. It confirms the service has been entered and records the date of birth value for correlation in server logs.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.flow:debugLog` | webMethods built-in |
+| Validate In | `$none` | No input validation |
+| Validate Out | `$none` | No output validation |
+| Log Level | Info | Standard informational logging |
+
+---
+
+### 3.2 Step 2 — Country Code Normalisation (BRANCH on COUNTRYCODE)
+
+**Mechanism:** `BRANCH` with `SWITCH="/EQUIFAX_INPUT/COUNTRYCODE"`
+
+**Purpose:** Normalises the SAP two-character country code to the three-character ISO 3166-1 alpha-3 format required by the Veda/Equifax downstream service.
+
+**Branch Cases:**
+
+| Branch Label | Condition | Action |
+|---|---|---|
+| `AU` | `EQUIFAX_INPUT/COUNTRYCODE` equals `"AU"` | Executes standalone MAP named `AU`; overwrites `EQUIFAX_INPUT/COUNTRYCODE` with static value `"AUS"` |
+| (default) | No other cases defined | Falls through; no transformation applied |
+
+**MAP `AU` — Detail:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Map Mode | STANDALONE | Independent pipeline manipulation |
+| Target Field | `EQUIFAX_INPUT/COUNTRYCODE` | Overwrite existing value |
+| Set Value | `"AUS"` | Three-character ISO country code |
+| OVERWRITE | true | Replaces existing value in pipeline |
+
+**Business Logic:** The SAP RFC function module likely supplies `AU` as the standard two-character country code (ISO 3166-1 alpha-2). The Veda IDMatrix XML schema (`idmatrix-v4-0.xsd`) expects a three-character code. This branch enforces that contract boundary. If the country code is already `AUS` or any other value, no transformation is applied.
+
+---
+
+### 3.3 Step 3 — Invoke queryVeda (with Input and Output MAPs)
+
+**Service Called:** `ManRegCustRealTimeProvider.service:queryVeda`
+
+**Purpose:** Forwards the normalised customer identity and driver's licence details to the Veda/Equifax IDMatrix HTTP/REST endpoint and retrieves the verification response.
+
+#### Input MAP (MAP MODE="INPUT")
+
+The following `MAPCOPY` and `MAPSET` operations transform the flat `EQUIFAX_INPUT` structure into the structured `vedaInput` document (`ManRegCustRealTimeProvider.doc:inputQueryVeda`):
+
+| Source Pipeline Field | Target `vedaInput` Field | Transformation |
+|---|---|---|
+| `EQUIFAX_INPUT/EQUIFAX_GUID` | `vedaInput/enquiryId` | Direct copy |
+| `EQUIFAX_INPUT/LASTNAME` | `vedaInput/individualDetails/lastName` | Direct copy |
+| `EQUIFAX_INPUT/FIRSTNAME` | `vedaInput/individualDetails/firstName` | Direct copy |
+| `EQUIFAX_INPUT/OTHERGIVENAME` | `vedaInput/individualDetails/otherGiveName` | Direct copy |
+| `EQUIFAX_INPUT/DATEOFBIRTH` | `vedaInput/individualDetails/dateOfBirth` | Direct copy |
+| `EQUIFAX_INPUT/COUNTRYCODE` | `vedaInput/driversLicenseDetails/countryCode` | Direct copy (post-normalisation: `AUS`) |
+| `EQUIFAX_INPUT/STATECODE` | `vedaInput/driversLicenseDetails/stateCode` | Direct copy |
+| `EQUIFAX_INPUT/LICENSENUMBER` | `vedaInput/driversLicenseDetails/licenseNumber` | Direct copy |
+| `EQUIFAX_INPUT/CARDNUMBER` | `vedaInput/driversLicenseDetails/cardNumber` | Direct copy (RFC****** addition) |
+| (static) | `vedaInput/verificationType[0]` | Static value `"DL"` (Driver's Licence); set via MAPSET as String array, dim=1 |
+
+**Additional pipeline variables visible in input MAP source:** `$rfcname` (String), `$action` (String, optional), `$tid` (String, optional) — these are SAP RFC adapter context variables present in the pipeline but not mapped into `vedaInput`.
+
+#### Output MAP (MAP MODE="OUTPUT")
+
+| Action | Detail |
+|---|---|
+| `MAPDELETE` | Removes `EQUIFAX_INPUT` from the pipeline after the call completes |
+| Retained in pipeline | `vedaInput` (type: `ManRegCustRealTimeProvider.doc:inputQueryVeda`) |
+| Retained in pipeline | `vedaOutput` (type: `ManRegCustRealTimeProvider.doc:outputQueryVeda`) |
+
+**Output Variables Captured:** `vedaOutput` (populated by `queryVeda` containing the Veda/Equifax response).
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `ManRegCustRealTimeProvider.service:queryVeda` | Custom provider service |
+| Validate In | `$none` | No validation |
+| Validate Out | `$none` | No validation |
+| Post-call cleanup | `EQUIFAX_INPUT` deleted | Reduces pipeline footprint |
+
+---
+
+### 3.4 Step 4 — Output Transformation (Veda to EQUIFAX_OUTPUT)
+
+**Mechanism:** Standalone `MAP` (MAP MODE="STANDALONE")
+
+**Purpose:** Extracts verification result fields from `vedaOutput` and populates the flat `EQUIFAX_OUTPUT` record for return to SAP. Also invokes `FmSystem.Services:result` via `MAPINVOKE`.
+
+**MAPCOPY Operations:**
+
+| Source (`vedaOutput`) | Target (`EQUIFAX_OUTPUT`) | Notes |
+|---|---|---|
+| `verificationOutput/messageId` | `EQUIFAX_OUTPUT/EQUIFAX_GUID` | Verification message ID echoed back |
+| `verificationOutput/overallOutcome` | `EQUIFAX_OUTPUT/EQUIFAX_OUTCOME` | Overall pass/fail outcome string |
+| `verificationOutput/totalPoints` | `EQUIFAX_OUTPUT/EQUIFAX_POINTS` | Identity points score |
+| `verificationOutput/verificationURL` | `EQUIFAX_OUTPUT/EQUIFAX_URL` | URL to the Veda verification record |
+
+**MAPINVOKE — `FmSystem.Services:result`:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `FmSystem.Services:result` | Internal framework result evaluation service |
+| INVOKE-ORDER | 0 | Executes first within the MAPINVOKE sequence |
+| Input MAP | Empty | No explicit input mappings |
+| Output MAP | Empty | No explicit output mappings |
+
+**Business Logic:** The `FmSystem.Services:result` invocation evaluates the result state of the `vedaOutput` and likely populates or validates `vedaOutput/return/result` (the boolean used in the subsequent BRANCH). This is a framework-level result resolution pattern commonly used in this integration layer.
+
+---
+
+### 3.5 Step 5 — SAP Return Structure Population (BRANCH on result)
+
+**Mechanism:** `BRANCH` with `SWITCH="/vedaOutput/return/result"`
+
+**Purpose:** Conditionally populates the SAP-standard `RETURN` structure based on whether the Veda verification was successful.
+
+#### Branch `true` — Verification Successful
+
+**Trigger:** `vedaOutput/return/result` evaluates to `"true"`
+
+| Target Field | Value / Source | Notes |
+|---|---|---|
+| `RETURN/TYPE` | Static: `"S"` | SAP success message type |
+| `RETURN/ID` | Static: `"ZZ"` | SAP custom message class |
+| `RETURN/NUMBER` | Static: `"000"` | SAP message number |
+| `RETURN/MESSAGE` | `vedaOutput/return/message` | Descriptive message from Veda response |
+
+#### Branch `false` — Verification Failed
+
+**Trigger:** `vedaOutput/return/result` evaluates to `"false"`
+
+| Target Field | Value / Source | Notes |
+|---|---|---|
+| `RETURN/TYPE` | Static: `"E"` | SAP error message type |
+| `RETURN/ID` | Static: `"ZZ"` | SAP custom message class |
+| `RETURN/NUMBER` | Static: `"000"` | SAP message number |
+| `RETURN/MESSAGE` | `vedaOutput/return/message` | Descriptive message from Veda response |
+
+**Business Logic:** The `RETURN` structure mirrors the SAP BAPIRET2 pattern. A `TYPE` of `S` signals to SAP that verification completed successfully and downstream processes may proceed. A `TYPE` of `E` signals that the verification failed and SAP should handle the rejection accordingly. Both branches use message class `ZZ` and message number `000`, which are generic/custom entries. The actual human-readable result is carried in `RETURN/MESSAGE`.
+
+---
+
+# 4. Data Models
+
+## 4.1 ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCRequestDocument
+
+This is the SAP RFC adapter-generated input document type. Its structure is inferred from the flow's pipeline source mappings as it exposes the `EQUIFAX_INPUT` record.
+
+| Field Name | Type | Description |
+|---|---|---|
+| `EQUIFAX_INPUT` | Record (IData) | Container record for all RFC import parameters |
+| `EQUIFAX_INPUT/EQUIFAX_GUID` | String | Unique GUID for the Equifax enquiry session |
+| `EQUIFAX_INPUT/LASTNAME` | String | Customer surname |
+| `EQUIFAX_INPUT/FIRSTNAME` | String | Customer first given name |
+| `EQUIFAX_INPUT/OTHERGIVENAME` | String | Customer additional given name(s) |
+| `EQUIFAX_INPUT/DATEOFBIRTH` | String | Customer date of birth |
+| `EQUIFAX_INPUT/COUNTRYCODE` | String | Country code (e.g. `AU`); normalised to `AUS` by flow |
+| `EQUIFAX_INPUT/STATECODE` | String | Australian state or territory code |
+| `EQUIFAX_INPUT/LICENSENUMBER` | String | Driver's licence number |
+| `EQUIFAX_INPUT/CARDNUMBER` | String | Driver's licence card number (added RFC****** dated 01/06/2022) |
+
+## 4.2 ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCReplyDocument
+
+This is the SAP RFC adapter-generated output document type. Its structure is inferred from the flow's pipeline target mappings.
+
+| Field Name | Type | Description |
+|---|---|---|
+| `EQUIFAX_OUTPUT` | Record (IData) | Verification result fields returned to SAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_GUID` | String | Message ID echoed from Veda response |
+| `EQUIFAX_OUTPUT/EQUIFAX_OUTCOME` | String | Overall verification outcome (e.g. VERIFIED, NOT VERIFIED) |
+| `EQUIFAX_OUTPUT/EQUIFAX_POINTS` | String | Total identity verification points score |
+| `EQUIFAX_OUTPUT/EQUIFAX_URL` | String | URL to the Veda verification result record |
+| `RETURN` | Record (IData) | SAP-standard return structure (BAPIRET2-style) |
+| `RETURN/TYPE` | String | Message type: `S` = Success, `E` = Error |
+| `RETURN/ID` | String | SAP message class (statically `ZZ`) |
+| `RETURN/NUMBER` | String | SAP message number (statically `000`) |
+| `RETURN/MESSAGE` | String | Human-readable result message from Veda |
+
+## 4.3 ManRegCustRealTimeProvider.doc:inputQueryVeda
+
+This canonical document type is defined in package `ManRegCustRealTimeProvider`. It was updated (RFC****** dated 31/05/2022) to add `cardNumber` to `driversLicenseDetails`.
+
+| Field Name | Type | Description |
+|---|---|---|
+| `enquiryId` | String | Unique identifier for the Equifax enquiry (from `EQUIFAX_GUID`) |
+| `individualDetails` | Record (IData, closed) | Container for personal identity fields |
+| `individualDetails/lastName` | String | Customer surname |
+| `individualDetails/firstName` | String | Customer first given name |
+| `individualDetails/otherGiveName` | String | Customer additional given name(s) |
+| `individualDetails/dateOfBirth` | String | Customer date of birth |
+| `driversLicenseDetails` | Record (IData, closed) | Container for driver's licence verification fields |
+| `driversLicenseDetails/countryCode` | String | Three-character ISO country code (e.g. `AUS`) |
+| `driversLicenseDetails/stateCode` | String | Issuing state or territory code |
+| `driversLicenseDetails/licenseNumber` | String | Driver's licence number |
+| `driversLicenseDetails/cardNumber` | String | Driver's licence card number (RFC****** addition, 31/05/2022) |
+| `verificationType` | String[] (dim=1) | Array of verification type codes; statically set to `["DL"]` (Driver's Licence) |
+
+## 4.4 ManRegCustRealTimeProvider.doc:outputQueryVeda
+
+This canonical output document type is populated by `queryVeda` with the Veda/Equifax HTTP response.
+
+| Field Name | Type | Description |
+|---|---|---|
+| `verificationOutput` | Record (IData) | Container for the core verification result fields |
+| `verificationOutput/messageId` | String | Veda-assigned message identifier; mapped to `EQUIFAX_GUID` |
+| `verificationOutput/overallOutcome` | String | Overall verification outcome string; mapped to `EQUIFAX_OUTCOME` |
+| `verificationOutput/totalPoints` | String | Total identity points score; mapped to `EQUIFAX_POINTS` |
+| `verificationOutput/verificationURL` | String | URL to the Veda verification record; mapped to `EQUIFAX_URL` |
+| `return` | Record (ref: `FmSystem.SysTypes:Result`, closed) | Framework result wrapper from `FmSystem.Services:result` |
+| `return/result` | String (boolean-like) | Boolean string (`"true"` / `"false"`) indicating overall call success |
+| `return/message` | String | Human-readable result message; mapped to `RETURN/MESSAGE` |
+
+## 4.5 ManRegCustRealTimeProvider.doc:inputRegisterCustomer
+
+This document type is defined in `ManRegCustRealTimeProvider` and appears in the broader package context. While not directly used as a flow signature document in `getEquifaxVerification`, it represents the extended customer registration payload relevant to the dependent package and migration scope.
+
+| Field Name | Type | Description |
+|---|---|---|
+| `application` | Record (IData, optional, closed) | Application context container |
+| `application/id` | String (optional) | Application identifier |
+| `customer` | Record (IData, closed) | Customer personal detail fields |
+| `customer/language` | String (maxLength: 2) | Customer language code |
+| `customer/title` | String (enum: `Mr`, `Ms`) | Customer salutation |
+| `customer/firstname` | String (optional) | Customer first name |
+| `customer/middlename` | String (optional) | Customer middle name |
+| `customer/lastName` | String (optional) | Customer last name |
+| `customer/emailAddress` | String (optional) | Customer email address |
+| `customer/street` | String (optional) | Customer street address |
+| `customer/suburb` | String (optional) | Customer suburb |
+| `customer/state` | String (optional) | Customer state |
+| `customer/postCode` | String (optional) | Customer post code |
+| `customer/country` | String (maxLength: 3, optional) | Customer country code |
+| `customer/poBoxNo` | String (optional) | PO Box number |
+| `customer/poBoxCity` | String (optional) | PO Box city |
+| `customer/poBoxState` | String (optional) | PO Box state |
+| `customer/poBoxPostCode` | String (optional) | PO Box post code |
+| `customer/poBoxCountry` | String (optional) | PO Box country |
+| `customer/faxNumber` | String (optional) | Customer fax number |
+| `customer/phoneNumber` | String (optional) | Customer phone number |
+| `customer/mobileNumber` | String (optional) | Customer mobile number |
+| `customer/paymentType` | String (enum: `CREDITCARD`, `INPERSON`, `PHUS`, `CALCUSTPH`, `CALCUSTMOB`, `STAFF`) | Payment method type |
+| `customer/paymentReceipt` | String (optional) | Payment receipt reference |
+| `customer/userID` | String (optional) | User identifier |
+| `customer/buyerNo` | String (optional) | Buyer number |
+| `customer/driverLicenseNo` | String (optional) | Driver's licence number |
+| `customer/driverLicenseState` | String (optional) | Driver's licence issuing state |
+| `customer/driverLicenseExpiry` | String (optional) | Driver's licence expiry date |
+| `customer/passportNo` | String (optional) | Passport number |
+| `customer/passportCountry` | String (optional) | Passport issuing country |
+| `customer/passportExpiry` | String (optional) | Passport expiry date |
+| `customer/dob` | String (optional) | Date of birth |
+| `customer/recManheimInfo` | String/boolean (optional) | Receive Manheim information flag |
+| `customer/rec3rdPartyInfo` | String/boolean (optional) | Receive third-party information flag |
+| `customer/medicareNumber` | String (optional) | Medicare card number |
+| `customer/medicareExpYearMonth` | String/gYearMonth (optional) | Medicare expiry year and month |
+| `customer/smsVerify` | String (optional) | SMS verification result (1=Pass, 2=Fail, 3=NoCheck) |
+| `customer/driverLicenseCountry` | String (optional) | Driver's licence issuing country |
+| `customer/eqOutcome` | String (optional) | Equifax verification outcome |
+| `customer/eqPoints` | String (optional) | Equifax points score |
+| `customer/eqMessageID` | String (optional) | Equifax message identifier |
+| `customer/custMembershipType` | String (enum: `FULL`, `INTERNATIONAL`, `DEALER`) | Customer membership category |
+| `customer/eqURL` | String (optional) | Equifax verification URL |
+| `customer/eqConsent` | String (optional) | Equifax consent flag |
+| `customer/cardNumber` | String | Driver's licence card number |
+| `customerX` | Record (IData, closed) | Extended/external customer record (mirrors `customer` structure for external system) |
+| `customerX/title` | String (optional) | Title |
+| `customerX/firstname` | String (optional) | First name |
+| `customerX/middlename` | String (optional) | Middle name |
+| `customerX/lastName` | String (optional) | Last name |
+| `customerX/emailAddress` | String (optional) | Email address |
+| `customerX/street` | String (optional) | Street |
+| `customerX/suburb` | String (optional) | Suburb |
+| `customerX/state` | String (optional) | State |
+| `customerX/postCode` | String (optional) | Post code |
+| `customerX/country` | String (maxLength: 3, optional) | Country |
+| `customerX/poBoxNo` | String (optional) | PO Box number |
+| `customerX/poBoxCity` | String (optional) | PO Box city |
+| `customerX/poBoxState` | String (optional) | PO Box state |
+| `customerX/poBoxPostCode` | String (optional) | PO Box post code |
+| `customerX/poBoxCountry` | String (optional) | PO Box country |
+| `customerX/faxNumber` | String (optional) | Fax number |
+| `customerX/phoneNumber` | String (optional) | Phone number |
+| `customerX/mobileNumber` | String (optional) | Mobile number |
+| `customerX/paymentReceipt` | String (optional) | Payment receipt |
+| `customerX/userID` | String (optional) | User ID |
+| `customerX/driverLicenseNo` | String (optional) | Driver's licence number |
+| `customerX/driverLicenseState` | String (optional) | Driver's licence state |
+| `customerX/driverLicenseExpiry` | String (optional) | Driver's licence expiry |
+| `customerX/passportNo` | String (optional) | Passport number |
+| `customerX/passportCountry` | String (optional) | Passport country |
+| `customerX/passportExpiry` | String (optional) | Passport expiry |
+| `customerX/dob` | String (optional) | Date of birth |
+| `customerX/recManheimInfo` | String (optional) | Receive Manheim info flag |
+| `customerX/rec3rdPartyInfo` | String (optional) | Receive third-party info flag |
+| `customerX/medicareNumber` | String (optional) | Medicare number |
+| `customerX/medicareExpYearMonth` | String (optional) | Medicare expiry year/month |
+| `customerX/smsVerify` | String (optional) | SMS verification result |
+| `customerX/driverLicenseCountry` | String (optional) | Driver's licence country |
+| `customerX/eqOutcome` | String (optional) | Equifax outcome |
+| `customerX/eqPoints` | String (optional) | Equifax points |
+| `customerX/eqMessageID` | String (optional) | Equifax message ID |
+| `docUrls` | Record[] (IData, optional, dim=1, closed) | Array of document URL references |
+| `docUrls[]/url` | String (optional) | Document URL |
+| `docUrls[]/fileName` | String (optional) | Document file name |
+| `dealerships` | Record[] (IData, optional, dim=1, closed) | Array of dealership records |
+| `dealerships[]/companyName` | String (optional) | Dealership company name |
+| `dealerships[]/membershipType` | String (enum: `BUSINESS`, `FRANCHISEDDEALER`, `NONFRANCHISEDDEALER`, `WRECKERPANELSHOP`) | Dealership membership type |
+| `dealerships[]/street` | String (optional) | Dealership street |
+| `dealerships[]/suburb` | String (optional) | Dealership suburb |
+| `dealerships[]/state` | String (optional) | Dealership state |
+| `dealerships[]/postCode` | String (optional) | Dealership post code |
+| `dealerships[]/country` | String (maxLength: 3, optional) | Dealership country |
+| `dealerships[]/faxNumber` | String (optional) | Dealership fax |
+| `dealerships[]/phoneNumber` | String (optional) | Dealership phone |
+| `dealerships[]/mobileNumber` | String (optional) | Dealership mobile |
+| `dealerships[]/poBoxNo` | String (optional) | Dealership PO Box |
+| `dealerships[]/poBoxCity` | String (optional) | Dealership PO Box city |
+| `dealerships[]/poBoxState` | String (optional) | Dealership PO Box state |
+| `dealerships[]/poBoxPostCode` | String (optional) | Dealership PO Box post code |
+| `dealerships[]/poBoxCountry` | String (optional) | Dealership PO Box country |
+| `dealerships[]/dealerLicense` | String (optional) | Dealer licence number |
+| `dealerships[]/buyerNo` | String (optional) | Buyer number |
+| `dealerships[]/abn` | String (optional) | ABN |
+| `dealerships[]/acn` | String (optional) | ACN |
+| `dealerships[]/dealerLicenseExpiry` | String (optional) | Dealer licence expiry date |
+| `dealerships[]/email` | String (optional) | Dealership email |
+| `dealerships[]/businessVerified` | String (optional) | Business verification status flag |
+| `dealerships[]/docUrls` | Record[] (IData, optional, dim=1, closed) | Dealership document URLs |
+| `dealerships[]/docUrls[]/url` | String (optional) | Document URL |
+| `dealerships[]/docUrls[]/fileName` | String (optional) | Document file name |
+| `dealerships[]/franchise` | Record[] (IData, optional, dim=1, closed) | Franchise associations |
+| `dealerships[]/franchise[]/franchiseCode` | String (optional) | Franchise code |
+| `dealerships[]/vicroadClientNo` | String (optional) | VicRoads client number (added RFC****** dated 31/05/2022) |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 ManRegCustRealTimeProvider.service:queryVeda
+
+**Package:** ManRegCustRealTimeProvider
+**Service Type:** Flow Service (inferred; acts as a provider-layer service that makes an outbound HTTP/REST call to the Veda/Equifax IDMatrix endpoint)
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| INPUT | `vedaInput` | Record (recref) | `ManRegCustRealTimeProvider.doc:inputQueryVeda` |
+| OUTPUT | `vedaOutput` | Record (recref) | `ManRegCustRealTimeProvider.doc:outputQueryVeda` |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Accepts the `vedaInput` document containing `individualDetails`, `driversLicenseDetails`, `verificationType` array, and `enquiryId`.
+- Constructs an HTTP/REST request conforming to the Veda IDMatrix v4.0 XML Schema (`http://vedaxml.com/vxml2/idmatrix-v4-0.xsd`).
+- Submits the verification request to the Veda/Equifax identity verification endpoint.
+- Parses the HTTP response and maps it into the `vedaOutput` document (`ManRegCustRealTimeProvider.doc:outputQueryVeda`).
+- Internally invokes `ManIdentityServices` package services (referenced as a dependent package), which likely contain the `verifyIdentity` service noted in the call chain (`getEquifaxVerification → queryVeda → verifyIdentity`).
+- Populates `vedaOutput/verificationOutput` fields: `messageId`, `overallOutcome`, `totalPoints`, `verificationURL`.
+- Populates `vedaOutput/return` (type `FmSystem.SysTypes:Result`) with a boolean `result` field and a `message` field for the framework result pattern.
+- Also carries `$rfcname`, `$action`, and `$tid` SAP RFC context variables through its pipeline (these are visible in the getEquifaxVerification pipeline source but not mapped into `vedaInput`).
+
+## 5.2 ManIdentityServices (verifyIdentity — referenced in call chain)
+
+**Package:** ManIdentityServices
+**Service:** `verifyIdentity` (referenced in the integration register call chain as the terminal service)
+**Service Type:** Flow Service (inferred)
+
+### 5.2.1 Signature
+
+*Full signature not available in provided source files. Referenced only via the integration register call chain entry `getEquifaxVerification → queryVeda → verifyIdentity`.*
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| INPUT | (inferred) identity verification fields | Record | (not defined in provided sources) |
+| OUTPUT | (inferred) verification result | Record | (not defined in provided sources) |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Acts as the innermost service in the three-level call chain.
+- Presumed to be the HTTP/REST client that directly calls the Veda IDMatrix endpoint (`http://vedaxml.com/vxml2/idmatrix-v4-0.xsd`).
+- Likely handles HTTP connection management, request serialisation to the Veda XML schema, response deserialisation, and error handling at the transport level.
+- Returns a structured result to `queryVeda` which aggregates it into `vedaOutput`.
+- Full implementation details not available from the provided source files; this service resides in the `ManIdentityServices` package.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:debugLog` | webMethods built-in flow service for writing diagnostic log entries to the Integration Server server log. Accepts `message`, `function`, and `level` parameters. |
+| `FmSystem.Services:result` | Internal framework service invoked via `MAPINVOKE` within the standalone output mapping step. Evaluates and resolves the `return/result` boolean on the `vedaOutput` structure. Part of the `FmSystem` package, which appears to be a custom framework package. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `EQUIFAX_INPUT` | Record (IData) | **Created** — populated from inbound SAP RFC request document `fmEquifaxRFCRequestDocument` | Service entry (SAP RFC adapter) |
+| `EQUIFAX_INPUT/EQUIFAX_GUID` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/LASTNAME` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/FIRSTNAME` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/OTHERGIVENAME` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/DATEOFBIRTH` | String | **Read** | Step 1 (debug log message) and Step 3 (input MAP to `queryVeda`) |
+| `EQUIFAX_INPUT/COUNTRYCODE` | String | **Read** (Step 2 BRANCH) → **Modified** (Step 2 MAP `AU`: `AU` → `AUS`) → **Read** (Step 3 Input MAP) | Steps 2, 3 |
+| `EQUIFAX_INPUT/STATECODE` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/LICENSENUMBER` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT/CARDNUMBER` | String | **Read** | Step 3 — Input MAP to `queryVeda` |
+| `EQUIFAX_INPUT` | Record (IData) | **Deleted** (MAPDELETE in queryVeda output MAP) | Step 3 — Output MAP |
+| `message` | String | **Created** (DATEOFBIRTH copied for debug log) | Step 1 — debugLog input MAP |
+| `function` | String | **Created** (static: `"Get Equifax Verification (SAP)"`) | Step 1 — debugLog input MAP |
+| `level` | String | **Created** (static: `"Info"`) | Step 1 — debugLog input MAP |
+| `vedaInput` | Record (recref: `inputQueryVeda`) | **Created** (populated in queryVeda input MAP) | Step 3 — Input MAP |
+| `vedaInput/enquiryId` | String | **Created** | Step 3 — Input MAP |
+| `vedaInput/individualDetails/*` | String | **Created** | Step 3 — Input MAP |
+| `vedaInput/driversLicenseDetails/*` | String | **Created** | Step 3 — Input MAP |
+| `vedaInput/verificationType` | String[] | **Created** (static: `["DL"]`) | Step 3 — Input MAP |
+| `vedaOutput` | Record (recref: `outputQueryVeda`) | **Created** (populated by `queryVeda` response) | Step 3 — service return |
+| `vedaOutput/verificationOutput/*` | String | **Created** | Step 3 — service return |
+| `vedaOutput/return/result` | String | **Created/Evaluated** by `FmSystem.Services:result` | Step 4 — MAPINVOKE |
+| `vedaOutput/return/message` | String | **Created** | Step 3 — service return |
+| `EQUIFAX_OUTPUT` | Record (IData) | **Created** | Step 4 — standalone MAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_GUID` | String | **Created** (from `vedaOutput/verificationOutput/messageId`) | Step 4 — standalone MAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_OUTCOME` | String | **Created** (from `vedaOutput/verificationOutput/overallOutcome`) | Step 4 — standalone MAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_POINTS` | String | **Created** (from `vedaOutput/verificationOutput/totalPoints`) | Step 4 — standalone MAP |
+| `EQUIFAX_OUTPUT/EQUIFAX_URL` | String | **Created** (from `vedaOutput/verificationOutput/verificationURL`) | Step 4 — standalone MAP |
+| `RETURN` | Record (IData) | **Created** | Step 5 — BRANCH (either `true` or `false` branch) |
+| `RETURN/TYPE` | String | **Created** (static: `"S"` or `"E"`) | Step 5 — BRANCH true/false |
+| `RETURN/ID` | String | **Created** (static: `"ZZ"`) | Step 5 — BRANCH true/false |
+| `RETURN/NUMBER` | String | **Created** (static: `"000"`) | Step 5 — BRANCH true/false |
+| `RETURN/MESSAGE` | String | **Created** (from `vedaOutput/return/message`) | Step 5 — BRANCH true/false |
+| `$rfcname` | String | **Present** in pipeline (SAP RFC adapter context) | Available throughout; not mapped |
+| `$action` | String (optional) | **Present** in pipeline (SAP RFC adapter context) | Available throughout; not mapped |
+| `$tid` | String (optional) | **Present** in pipeline (SAP RFC adapter context) | Available throughout; not mapped |
+
+---
+
+# 8. Error Handling Strategy
+
+There is no explicit `TRY/CATCH` block defined within the `getEquifaxVerification` flow itself. Error handling is handled through the following mechanisms:
+
+## 8.1 Verification Failure — Negative Outcome Branch
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `vedaOutput/return/result` evaluates to `"false"` after `FmSystem.Services:result` executes |
+| Action | BRANCH routes to the `false` branch MAP |
+| Service Called | Standalone MAP (no external service call) |
+| RETURN/TYPE Set To | `"E"` (SAP Error type) |
+| RETURN/ID Set To | `"ZZ"` |
+| RETURN/NUMBER Set To | `"000"` |
+| RETURN/MESSAGE Set To | Value from `vedaOutput/return/message` |
+| Result/Outcome | Flow completes normally; SAP receives an RFC reply with `RETURN/TYPE = "E"` and a descriptive message; SAP is responsible for handling the error condition |
+
+## 8.2 Audit on Error
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception or service error during flow execution |
+| Action | Integration Server audit framework captures the error event |
+| Configuration | `auditsettings/onError = true` in node.ndf |
+| Audit Level | off (general audit off; error-specific audit enabled) |
+| Result/Outcome | Error event is recorded in the IS audit log; no automatic retry (retry_max = 0); the exception propagates back to the SAP RFC caller as an RFC exception |
+
+## 8.3 No Retry Mechanism
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any transient failure in `queryVeda` (e.g. HTTP timeout to Veda endpoint) |
+| Action | None — retry is not configured |
+| Configuration | `retry_max = 0`, `retry_interval = 0` |
+| Result/Outcome | The exception propagates immediately to the SAP caller; no automatic retry attempts are made; SAP must implement any re-submission logic |
+
+## 8.4 No Circuit Breaker
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Repeated failures to the Veda endpoint |
+| Action | None — circuit breaker is not configured |
+| Configuration | Circuit Breaker: not set |
+| Result/Outcome | All calls pass through regardless of downstream availability; no protection against cascading failures |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 SAP RFC Connection (WmSAP Adapter)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Adapter Package | WmSAP | Must be installed and licensed on the Integration Server |
+| RFC Function Module Name | Not explicitly named in source files (referenced via `$rfcname` pipeline variable) | The SAP ABAP RFC function module must be defined in the SAP system and registered to call this IS service |
+| Connection Alias | Not specified in source; defined in WmSAP adapter configuration | Configure in IS Administrator → Adapters → SAP |
+| SAP System ID | Not specified in source | Required for WmSAP listener configuration |
+| SAP Client | Not specified in source | Required for WmSAP connection |
+| SAP Host/Port | Not specified in source | Required for WmSAP connection |
+| RFC Program ID | Not specified in source | The registered program ID in SAP SM59 for inbound RFC |
+| Input Document Type | `ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCRequestDocument` | Must be regenerated if RFC function module interface changes |
+| Output Document Type | `ManRegCustRealTimeSAPConsumer.adapter.sap:fmEquifaxRFCReplyDocument` | Must be regenerated if RFC function module interface changes |
+
+## 9.2 Veda/Equifax IDMatrix HTTP Endpoint
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Endpoint URL | `http://vedaxml.com/vxml2/idmatrix-v4-0.xsd` | As registered; note this is HTTP (not HTTPS) — review security requirements |
+| Protocol | HTTP/REST | Outbound from IS to Equifax/Veda |
+| Authentication | Not explicitly configured in provided sources | Likely configured within `ManIdentityServices` package or HTTP connection alias |
+| XML Schema Version | IDMatrix v4.0 | `idmatrix-v4-0.xsd` |
+| HTTP Connection Alias | Not specified | Define in IS Administrator → Settings → Proxy Servers or Connection Aliases |
+| Timeout | Not specified in source files | Should be configured in the HTTP connection alias or within `queryVeda`/`verifyIdentity` |
+
+**Expected Input Format to Veda Endpoint (inferred from mapped fields):**
+
+```xml
+<!-- Inferred Veda IDMatrix v4.0 request structure based on mapped fields -->
+<idMatrixRequest>
+  <enquiryId>EQUIFAX_GUID_VALUE</enquiryId>
+  <individualDetails>
+    <lastName>LASTNAME_VALUE</lastName>
+    <firstName>FIRSTNAME_VALUE</firstName>
+    <otherGiveName>OTHERGIVENAME_VALUE</otherGiveName>
+    <dateOfBirth>DATEOFBIRTH_VALUE</dateOfBirth>
+  </individualDetails>
+  <driversLicenseDetails>
+    <countryCode>AUS</countryCode>
+    <stateCode>STATECODE_VALUE</stateCode>
+    <licenseNumber>LICENSENUMBER_VALUE</licenseNumber>
+    <cardNumber>CARDNUMBER_VALUE</cardNumber>
+  </driversLicenseDetails>
+  <verificationType>DL</verificationType>
+</idMatrixRequest>
+```
+
+## 9.3 Package Dependencies
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ManRegCustRealTimeSAPConsumer` | Must be deployed | Contains `getEquifaxVerification` (this service) and SAP adapter documents |
+| `ManRegCustRealTimeProvider` | Must be deployed | Contains `queryVeda` service and canonical document types |
+| `ManIdentityServices` | Must be deployed | Contains `verifyIdentity` and HTTP client logic for Veda |
+| `WmSAP` | Must be installed | webMethods SAP Adapter for inbound RFC handling |
+| `FmSystem` | Must be deployed | Internal framework package containing `FmSystem.Services:result` and `FmSystem.SysTypes:Result` |
+
+## 9.4 FmSystem Framework Package
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `FmSystem` | Custom/internal framework package |
+| Required Service | `FmSystem.Services:result` | Invoked via MAPINVOKE in Step 4 |
+| Required Type | `FmSystem.SysTypes:Result` | Referenced as the type of `vedaOutput/return` |
+| Deployment | Must be present on target IS | Without this package the MAPINVOKE and document type reference will fail |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create an inbound integration endpoint** that accepts a synchronous request containing the `EQUIFAX_INPUT` record fields: `EQUIFAX_GUID`, `LASTNAME`, `FIRSTNAME`, `OTHERGIVENAME`, `DATEOFBIRTH`, `COUNTRYCODE`, `STATECODE`, `LICENSENUMBER`, `CARDNUMBER`. On the source platform this is SAP RFC; on a target platform this may be REST, SOAP, or a message queue depending on the migration target.
+2. **Implement a diagnostic logging step** at service entry, capturing at minimum the function name (`Get Equifax Verification (SAP)`) and the `DATEOFBIRTH` value for traceability.
+3. **Implement country code normalisation logic**: if `COUNTRYCODE` equals `"AU"`, replace with `"AUS"` before forwarding downstream. This is a simple conditional string substitution.
+4. **Construct the Veda IDMatrix v4.0 HTTP request** by mapping the input fields to the canonical document structure: personal details (`lastName`, `firstName`, `otherGiveName`, `dateOfBirth`) under `individualDetails`; licence fields (`countryCode`, `stateCode`, `licenseNumber`, `cardNumber`) under `driversLicenseDetails`; set `verificationType` as a list with single value `"DL"`.
+5. **Submit the HTTP/REST request** to the Veda/Equifax IDMatrix endpoint (`http://vedaxml.com/vxml2/idmatrix-v4-0.xsd`), handling authentication, TLS (if upgrading from HTTP), and timeout requirements.
+6. **Parse the HTTP response** and extract `messageId`, `overallOutcome`, `totalPoints`, and `verificationURL` from `verificationOutput`.
+7. **Evaluate the verification result**: determine a boolean success/failure condition from the response (equivalent to `vedaOutput/return/result`).
+8. **Populate the output structure**:
+   - Map `messageId → EQUIFAX_GUID`, `overallOutcome → EQUIFAX_OUTCOME`, `totalPoints → EQUIFAX_POINTS`, `verificationURL → EQUIFAX_URL` into `EQUIFAX_OUTPUT`.
+   - On success: set `RETURN/TYPE = "S"`, `RETURN/ID = "ZZ"`, `RETURN/NUMBER = "000"`, `RETURN/MESSAGE = <response message>`.
+   - On failure: set `RETURN/TYPE = "E"`, `RETURN/ID = "ZZ"`, `RETURN/NUMBER = "000"`, `RETURN/MESSAGE = <response message>`.
+9. **Return the composite response** (`EQUIFAX_OUTPUT` + `RETURN`) to the calling system. If the target is still SAP via RFC, this maps back into the RFC reply document structure. If the target is REST, serialise to JSON or XML as appropriate.
+10. **Implement error handling**: wrap the HTTP call in a try/catch equivalent; on transport or system errors, return `RETURN/TYPE = "E"` with an appropriate error message and ensure errors are logged.
+11. **Implement audit/observability**: log the final outcome (success/failure, outcome code, points) at service exit for operational monitoring.
+12. **Remove sensitive data from pipeline**: ensure `EQUIFAX_INPUT` is cleared/not persisted after the downstream call, as it contains PII (names, DOB, licence numbers, card numbers).
+
+## 10.2 Key Business Rules
+
+- **Country Code Normalisation**: The value `AU` must be translated to `AUS` before submitting to the Veda service. No other country code translations are defined; all other values pass through unchanged.
+- **Verification Type is always Driver's Licence**: `verificationType` is statically hardcoded to `["DL"]` in all cases. This service only supports DL-based verification; passport or Medicare-based paths are not in scope for this specific service.
+- **Card Number is a required mapping**: `CARDNUMBER` was explicitly added as a change (RFC****** dated 01/06/2022) and must be included in the driver's licence details payload to Veda.
+- **SAP RETURN structure follows BAPIRET2 conventions**: `TYPE` must be `"S"` for success or `"E"` for error; `ID` is always `"ZZ"` (custom message class); `NUMBER` is always `"000"`.
+- **EQUIFAX_GUID is an echo field**: the `EQUIFAX_OUTPUT/EQUIFAX_GUID` field echoes back the `messageId` from the Veda response, not the original `EQUIFAX_GUID` sent in the request.
+- **Pipeline cleanup is enabled**: the flow runs with `CLEANUP=true`, meaning variables not in the output signature are removed at flow completion.
+- **No retry on failure**: failures are reported immediately to SAP without any retry attempt.
+- **Audit on error only**: normal processing does not generate audit records; only errors trigger audit capture.
+- **The service is stateless**: `stateless=yes` means no session state is maintained between invocations.
+- **SAP RFC context variables (`$rfcname`, `$action`, `$tid`) are present but not forwarded** to the Veda service; they are SAP adapter context markers only.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type/Notes |
+|---|---|---|
+| `getEquifaxVerification` (this service) | `ManRegCustRealTimeSAPConsumer` | Top-level flow service; SAP RFC inbound entry point |
+| `fmEquifaxRFCRequestDocument` | `ManRegCustRealTimeSAPConsumer` | SAP RFC adapter-generated input document type |
+| `fmEquifaxRFCReplyDocument` | `ManRegCustRealTimeSAPConsumer` | SAP RFC adapter-generated output document type |
+| `queryVeda` | `ManRegCustRealTimeProvider` | Provider-layer service; constructs and submits Veda HTTP request |
+| `inputQueryVeda` (document) | `ManRegCustRealTimeProvider` | Canonical Veda request document type |
+| `outputQueryVeda` (document) | `ManRegCustRealTimeProvider` | Canonical Veda response document type |
+| `inputRegisterCustomer` (document) | `ManRegCustRealTimeProvider` | Extended customer registration document (package scope; not directly used by this flow) |
+| `verifyIdentity` | `ManIdentityServices` | Terminal HTTP client service in the call chain |
+| `FmSystem.Services:result` | `FmSystem` | Framework result resolution service (MAPINVOKE) |
+| `FmSystem.SysTypes:Result` | `FmSystem` | Framework result document type (referenced in `vedaOutput/return`) |
+| `pub.flow:debugLog` | `WmPublic` | webMethods built-in debug logging service |
+| WmSAP Adapter | `WmSAP` | Inbound SAP RFC listener and adapter runtime |
+
+---
+
+# 11. Sequence Diagram
+
+The following sequence diagram illustrates the complete message flow through all participants, from the SAP system initiating the RFC call through to the Veda/Equifax identity service and the response path back to SAP.
+
+The flow is entirely synchronous. SAP blocks waiting for the RFC response. webMethods processes the request through two intermediate service layers before reaching the external HTTP endpoint. The result traverses back through the same chain.
+
+```
+SAP System         getEquifaxVerification       pub.flow:debugLog     queryVeda             verifyIdentity        Veda/Equifax
+(RFC Caller)       (ManRegCustRealTimeSAP        (WmPublic)            (ManRegCust           (ManIdentity          IDMatrix API
+                    Consumer)                                           RealTimeProvider)      Services)
+     |                      |                         |                    |                      |                    |
+     |--- RFC Call -------->|                         |                    |                      |                    |
+     |  EQUIFAX_INPUT       |                         |                    |                      |                    |
+     |  (EQUIFAX_GUID,      |                         |                    |                      |                    |
+     |   LASTNAME,          |                         |                    |                      |                    |
+     |   FIRSTNAME,         |                         |                    |                      |                    |
+     |   OTHERGIVENAME,     |                         |                    |                      |                    |
+     |   DATEOFBIRTH,       |                         |                    |                      |                    |
+     |   COUNTRY

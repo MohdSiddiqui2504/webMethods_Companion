@@ -1,0 +1,754 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManPhotoManagementSystem.process:processNotifyToSap`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00011 |
+| Source Package | ManPhotoManagementSystem |
+| Source Service | processNotifyToSap |
+| Source System | webMethods IS |
+| FQN (Top-Level Service) | ManPhotoManagementSystem.process:processNotifyToSap |
+| Protocol(s) | HTTP REST (inbound); SAP RFC via WmSAP Adapter (outbound to SAP) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response |
+| HTTP Methods | N/A |
+| Internal Call Chain | processNotifyToSap → getPhotoNotification → errorHandler |
+| End-to-End Flow Description | SOURCE (ManPhotoManagementSystem): The `processNotifyToSap` service is the top-level entry point. Delivers data to SAP system via adapter connection. INTERNAL CHAIN: processNotifyToSap → getPhotoNotification → errorHandler. TARGET SYSTEM: SAP |
+| Target / End Service | ManPhotoManagementSystem.process:processNotifyToSap |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManPhotoManagementSystem |
+| Audit Level | *(not configured — off)* |
+| Retry Max | 0 *(platform default; flow implements custom retry via `pub.flow:throwExceptionForRetry`)* |
+| Circuit Breaker | *(not configured)* |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration serves as the orchestration entry point for delivering a **Photo Notification** from the **ManPhotoManagementSystem** (Photo Management System) to **SAP** via the webMethods SAP Adapter (WmSAP). When a material photo notification event is received, this service:
+
+1. Accepts an inbound request carrying a `getNotification` document that contains a `materialNumber`.
+2. Logs the incoming notification at `Info` level for observability.
+3. Invokes the SAP Adapter service `getPhotoNotification`, passing the `materialNumber` (mapped to the SAP RFC parameter `MATNR`) to notify SAP that a photo is associated with the given material.
+4. Inspects the SAP `RETURN` structure returned from the RFC call, branching on the `RETURN/TYPE` field:
+   - If `TYPE = "E"` (SAP error), the flow delegates to the internal `errorHandler` service to handle the failure.
+   - For all other return types (success or warning — `$default`), the flow logs a success message at `Info` level, including the SAP `RETURN/MESSAGE` and the original `materialNumber`.
+5. If any unhandled exception occurred during the primary processing sequence, the outer error-handling sequence retrieves the last error (`pub.flow:getLastError`), logs it at `Error` level, sets a `retry = "TRUE"` flag, and then triggers `pub.flow:throwExceptionForRetry` to signal that the message should be retried by the calling infrastructure.
+
+The business purpose is to keep SAP informed about photo availability for materials managed in the Photo Management System, maintaining data consistency between the two platforms in near real-time.
+
+## 1.2 Service Description from Source
+
+> *(The `node_comment` field in the `processNotifyToSap/node.ndf` file is empty — no developer description text was provided in the source definition.)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Receive inbound request** — Service is invoked with a pipeline containing the document `ManPhotoManagementSystem.document:getNotification` (field: `materialNumber`).
+2. **Log request (Info)** — Call `pub.flow:debugLog` with level `Info`, function `"Photo Notification"`, and message `"PhotoNotification is subscribed to be sent to SAP <materialNumber>"`.
+3. **Invoke SAP Adapter** — Call `ManPhotoManagementSystem.adapters.sap:getPhotoNotification`; map `getNotification/materialNumber` → SAP input field `MATNR`. Capture SAP output record `RETURN`.
+4. **Branch on `RETURN/TYPE`** — Evaluate the SAP RETURN structure type field:
+   - **Case `"E"` (Error):** Call `ManPhotoManagementSystem.error:errorHandler` to handle the SAP-reported error; pipeline contains `getNotification`, `RETURN`, and `error` fields.
+   - **Case `$default` (Success/Other):** Call `pub.flow:debugLog` with level `Info`, function `"Photo Notification"`, and message `"PhotoNotification sent to SAP successfully. <RETURN/MESSAGE>. <materialNumber>"`.
+5. **Outer error sequence (EXIT-ON: DONE)** — If the inner sequence failed:
+   - Call `pub.flow:getLastError` to populate `lastError` (typed as `pub.event:exceptionInfo`) in the pipeline.
+   - Call `pub.flow:debugLog` with level `Error`, function `"Photo Notification"`, and message sourced from `lastError/error`.
+   - Execute a standalone MAP to set pipeline variable `retry = "TRUE"`.
+6. **Retry branch** — Branch on pipeline variable `retry`; if value is `"TRUE"`, invoke `pub.flow:throwExceptionForRetry` to propagate the error for retry handling.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref / IData) | The notification document containing the material number to be sent to SAP. See Section 4.1 for full field definition. |
+
+> **Note:** The input signature references the document type `ManPhotoManagementSystem.document:getNotification` as a closed record reference (`rec_closed = true`). The only user-populated field within this document that is consumed by this service is `materialNumber`.
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(none)* | — | The `sig_out` record in `node.ndf` contains no defined output fields. This service does not return a structured output document to the caller. All results are communicated via side-effects (SAP RFC call) or exception propagation. |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (`svc_type = flow`, `svc_subtype = default`) |
+| Signature Type | Java 3.5 (`svc_sigtype = java 3.5`) |
+| Stateless | Yes (`stateless = yes`) |
+| Caching | No (`caching = no`) |
+| Prefetch | No (`prefetch = no`) |
+| Audit Level | Off (`audit_level = off`) |
+| Audit on Error | True (`auditsettings/onError = true`) |
+| Audit on Start | False (`auditsettings/startExecution = false`) |
+| Audit on Stop | False (`auditsettings/stopExecution = false`) |
+| Retry Max (platform) | 0 (`retry_max = 0`) |
+| Retry Interval | 0 (`retry_interval = 0`) |
+| Circuit Breaker | Not configured |
+| HTTP Methods | N/A |
+| Input Validation | None (`svc_in_validator_options = none`) |
+| Output Validation | None (`svc_out_validator_options = none`) |
+| Pipeline Cleanup | Yes (`CLEANUP = true` in flow.xml) |
+| Check Internal ACLs | No (`check_internal_acls = no`) |
+| Is Public | No (`is_public = false`) |
+| System Service | No (`system_service = no`) |
+| Pipeline Option | 1 (`pipeline_option = 1`) |
+
+---
+
+# 3. Detailed Flow Logic
+
+The top-level flow is structured as a **two-part outer SEQUENCE** with `CLEANUP = true`. The first inner sequence (`EXIT-ON="FAILURE"`) contains the primary business logic: logging, the SAP adapter call, and result-based branching. The second inner sequence (`EXIT-ON="DONE"`) acts as the catch/finally block, executing only when the primary sequence has completed (either in success or failure), gathering the last error, logging it, and setting the retry flag. A final top-level `BRANCH` on the `retry` variable determines whether `pub.flow:throwExceptionForRetry` is called.
+
+---
+
+### 3.1 Step 1 — Log Incoming Request (`pub.flow:debugLog`)
+
+**Position:** Inside inner SEQUENCE (`EXIT-ON="FAILURE"`), first INVOKE.
+
+**What is called:** `pub.flow:debugLog` — the webMethods standard debug logging built-in.
+
+**Input parameters mapped (MAP MODE="INPUT"):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `level` | `"Info"` | Hardcoded via MAPSET |
+| `function` | `"Photo Notification"` | Hardcoded via MAPSET |
+| `message` | `"PhotoNotification is subscribed to be sent to SAP %ManPhotoManagementSystem.document:getNotification/materialNumber%"` | Variable substitution: `materialNumber` is resolved from pipeline at runtime |
+
+**Output MAP (MODE="OUTPUT"):** Deletes the `message`, `function`, and `level` fields from the pipeline post-invocation (cleanup). The `ManPhotoManagementSystem.document:getNotification` document is retained in the pipeline output map for subsequent steps.
+
+**Business Logic:** Records an audit trail entry confirming that a photo notification for a specific material number has been received and is being dispatched to SAP.
+
+---
+
+### 3.2 Step 2 — Invoke SAP Adapter (`ManPhotoManagementSystem.adapters.sap:getPhotoNotification`)
+
+**Position:** Inside inner SEQUENCE (`EXIT-ON="FAILURE"`), second INVOKE.
+
+**What is called:** `ManPhotoManagementSystem.adapters.sap:getPhotoNotification` — a WmSAP Adapter service that invokes an SAP RFC function to notify SAP of a photo for a given material.
+
+**Input parameters mapped (MAP MODE="INPUT"):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `$connectionName` | *(not explicitly set in the map — resolved from adapter service configuration)* | Optional; adapter resolves connection alias from its own node configuration |
+| `MATNR` | Mapped from `ManPhotoManagementSystem.document:getNotification/materialNumber` | MAPCOPY: `/ManPhotoManagementSystem.document:getNotification/materialNumber` → `/MATNR` |
+
+**Output variables captured (MAP MODE="OUTPUT"):**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `MATNR` | String | Echoed back from SAP RFC; deleted from pipeline in output map via MAPDELETE |
+| `RETURN` | Record (IData) | SAP standard RETURN structure; retained in pipeline for BRANCH evaluation |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref) | Preserved in pipeline for downstream steps |
+
+**Output MAP (MODE="OUTPUT"):** Deletes `MATNR` from the pipeline. `RETURN` and `getNotification` are retained.
+
+**Business Logic:** This is the core integration action. The `materialNumber` is translated into the SAP RFC field name `MATNR` and passed to the SAP system. SAP returns a `RETURN` structure conforming to the standard BAPIRET2 or similar pattern, with at minimum a `TYPE` field (e.g., `"S"` for success, `"E"` for error, `"W"` for warning) and a `MESSAGE` field.
+
+---
+
+### 3.3 Step 3 — Branch on SAP RETURN TYPE (`BRANCH SWITCH="/RETURN/TYPE"`)
+
+**Position:** Inside inner SEQUENCE (`EXIT-ON="FAILURE"`), following the SAP adapter INVOKE.
+
+**What is evaluated:** The value of pipeline variable `RETURN/TYPE` (string field within the `RETURN` record returned by the SAP RFC).
+
+**Branches defined:**
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `E` | `RETURN/TYPE == "E"` | Execute SEQUENCE `NAME="E"` (EXIT-ON="FAILURE") — call `errorHandler` |
+| `$default` | All other values (success, warning, etc.) | Execute SEQUENCE `NAME="$default"` (EXIT-ON="FAILURE") — log success |
+
+---
+
+### 3.3.1 Branch E — Error Path (`ManPhotoManagementSystem.error:errorHandler`)
+
+**What is called:** `ManPhotoManagementSystem.error:errorHandler`
+
+**Input to errorHandler (from pipeline — no explicit INPUT map):** The pipeline at this point contains:
+- `ManPhotoManagementSystem.document:getNotification` (document with `materialNumber`)
+- `RETURN` (SAP RETURN record)
+- `error` (string field — present in output map definition)
+
+**Output MAP (MODE="OUTPUT"):** Deletes the `error` field from the pipeline post-invocation. `getNotification` and `RETURN` are retained.
+
+**Business Logic:** When SAP signals an error (`TYPE = "E"`), the error handler service is invoked to perform error processing (see Section 5 for implementation notes). The `error` variable is cleaned up from the pipeline after the handler runs.
+
+---
+
+### 3.3.2 Branch $default — Success Path (`pub.flow:debugLog`)
+
+**What is called:** `pub.flow:debugLog`
+
+**Input parameters mapped (MAP MODE="INPUT"):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `level` | `"Info"` | Hardcoded via MAPSET |
+| `function` | `"Photo Notification"` | Hardcoded via MAPSET |
+| `message` | `"PhotoNotification sent to SAP successfully. %RETURN/MESSAGE%. %ManPhotoManagementSystem.document:getNotification/materialNumber%"` | Variable substitution: `RETURN/MESSAGE` and `materialNumber` resolved at runtime |
+
+**Output MAP (MODE="OUTPUT"):** Deletes `function`, `level`, and `message` from the pipeline. `getNotification` and `RETURN` are retained.
+
+**Business Logic:** Confirms successful transmission to SAP by logging the SAP-returned message alongside the originating material number.
+
+---
+
+### 3.4 Step 4 — Outer Error Sequence: Get Last Error (`pub.flow:getLastError`)
+
+**Position:** Outer SEQUENCE (`EXIT-ON="DONE"`), first INVOKE. This sequence executes when the inner sequence exits — regardless of success or failure — but is structurally positioned to serve as the error handler for exceptions thrown by the inner sequence (unhandled failures propagate up).
+
+**What is called:** `pub.flow:getLastError`
+
+**Output variables captured:**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `lastError` | recref (`pub.event:exceptionInfo`) | Contains `error` (string) and other exception metadata |
+
+**Business Logic:** Retrieves the most recent unhandled exception from the webMethods IS error context for logging and retry determination.
+
+---
+
+### 3.5 Step 5 — Outer Error Sequence: Log Error (`pub.flow:debugLog`)
+
+**What is called:** `pub.flow:debugLog`
+
+**Input parameters mapped (MAP MODE="INPUT"):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `function` | `"Photo Notification"` | Hardcoded via MAPSET |
+| `level` | `"Error"` | Hardcoded via MAPSET |
+| `message` | Mapped from `lastError/error` | MAPCOPY: `/lastError/error` → `/message` |
+
+**Available source fields in this map:**
+- `ManPhotoManagementSystem.document:getNotification`
+- `RETURN`
+- `lastError` (recref: `pub.event:exceptionInfo`)
+
+**Output MAP (MODE="OUTPUT"):** Deletes `message`, `function`, and `level` from the pipeline.
+
+**Business Logic:** Writes the exception detail to the IS server log at `Error` level, providing diagnostic information for operations teams.
+
+---
+
+### 3.6 Step 6 — Outer Error Sequence: Set Retry Flag (Standalone MAP)
+
+**Position:** Outer SEQUENCE (`EXIT-ON="DONE"`), standalone MAP node (comment: `--Hardcode Retry--`).
+
+**What is performed:** A MAPSET operation sets pipeline variable `retry = "TRUE"`.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Target field | `retry` (string) | Created in pipeline |
+| Value set | `"TRUE"` | Hardcoded string literal |
+
+**Business Logic:** This flag acts as a signal to the subsequent BRANCH at the top level of the flow. Setting `retry = "TRUE"` unconditionally means that any exception reaching the outer sequence will trigger retry logic.
+
+---
+
+### 3.7 Step 7 — Top-Level Retry Branch (`BRANCH SWITCH="/retry"`)
+
+**Position:** Top-level flow, following both outer sequences.
+
+**What is evaluated:** The value of pipeline variable `retry` (string).
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `TRUE` | `retry == "TRUE"` | Invoke `pub.flow:throwExceptionForRetry` |
+
+**What is called (if branch matches):** `pub.flow:throwExceptionForRetry` — re-throws the last exception to signal the IS runtime (or calling trigger/adapter) that this service invocation should be retried.
+
+**Business Logic:** If an unhandled error occurred in the primary business sequence, the flow will always set `retry = "TRUE"`, causing the exception to be re-thrown for retry handling by the infrastructure. If no error occurred, `retry` is never set and this branch is skipped (no `$default` branch is defined).
+
+---
+
+# 4. Data Models
+
+## 4.1 `ManPhotoManagementSystem.document:getNotification`
+
+This is the primary inbound document type, used as the input signature of `processNotifyToSap`. It carries the material number identifying the photo notification to be sent to SAP. It is also declared as a publishable document (Broker event type defined in `eventDescription`), indicating it may be consumed via publish-subscribe in addition to direct service invocation.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String (`field_type = string`, `field_dim = 0`) | `java.lang.String` | The SAP material number (maps to RFC field `MATNR`) for which a photo notification is being sent. |
+| `_env` | Record reference (`field_type = recref`, optional) | `IData` (ref: `pub.publish:envelope`) | Standard webMethods Broker publish envelope. Optional; present when document is delivered via Broker/Messaging. |
+
+**Broker / Messaging Metadata:**
+
+| Property | Value |
+|---|---|
+| Broker Event Type Name | `wm::is::ManPhotoManagementSystem::document::getNotification` |
+| Time To Live | 0 (unlimited) |
+| Storage Type | `guaranteed` |
+| Client Validation | `true` |
+
+---
+
+## 4.2 `ManPhotoManagementSystem.document:barcodeDetailsRequest`
+
+This document type is defined in the package but is **not directly used** in the `processNotifyToSap` flow. It is documented here as part of the package's complete data model inventory.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `materialNumber` | String | `java.lang.String` | SAP material number. |
+| `barCode` | String | `java.lang.String` | Barcode value associated with the material. |
+
+---
+
+## 4.3 `ManPhotoManagementSystem.document:getPhotoURLRequest`
+
+This document type is defined in the package but is **not directly used** in the `processNotifyToSap` flow. It is documented here as part of the package's complete data model inventory.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `I_MATERIALS` | Record Array (`field_dim = 1`) | `IData[]` | Array of material entries to look up photo URLs for. |
+| `I_MATERIALS[*]/MATNR` | String | `java.lang.String` | SAP material number within each array entry. |
+
+---
+
+## 4.4 `ManPhotoManagementSystem.document:getPhotoURLResponse`
+
+This document type is defined in the package but is **not directly used** in the `processNotifyToSap` flow. It is documented here as part of the package's complete data model inventory.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `O_PHOTO_COUNTS` | Record Array (optional, `field_dim = 1`) | `IData[]` | Array of photo count results per material. |
+| `O_PHOTO_COUNTS[*]/MATNR` | String | `java.lang.String` | Material number. |
+| `O_PHOTO_COUNTS[*]/PHOTO_COUNT` | Object | `java.lang.Integer` | Number of photos available for the material. |
+| `O_PHOTO_URLS` | Record Array (optional, `field_dim = 1`) | `IData[]` | Array of photo URL records per material. |
+| `O_PHOTO_URLS[*]/MATERIAL` | String | `java.lang.String` | Material identifier. |
+| `O_PHOTO_URLS[*]/PHOTO_SEQ` | Object | `java.lang.Integer` | Sequence number of the photo. |
+| `O_PHOTO_URLS[*]/PHOTO_PURPOSE` | String | `java.lang.String` | Purpose code of the photo (e.g., main, alternate). |
+| `O_PHOTO_URLS[*]/PHOTO_TYPE` | String | `java.lang.String` | Type/format of the photo. |
+| `O_PHOTO_URLS[*]/PHOTO_URL` | String | `java.lang.String` | URL to access the photo. |
+| `O_PHOTO_URLS[*]/ERDAT` | String | `java.lang.String` | Creation date (SAP date format YYYYMMDD). |
+| `O_PHOTO_URLS[*]/ERZET` | String | `java.lang.String` | Creation time (SAP time format HHMMSS). |
+| `O_PHOTO_URLS[*]/AEDAT` | String | `java.lang.String` | Last change date (SAP date format YYYYMMDD). |
+| `O_PHOTO_URLS[*]/AEZEIT` | String | `java.lang.String` | Last change time (SAP time format HHMMSS). |
+
+---
+
+## 4.5 `ManPhotoManagementSystem.document:barcodeDetailsResponse`
+
+This document type is defined in the package but is **not directly used** in the `processNotifyToSap` flow. It is documented here as part of the package's complete data model inventory.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `appID` | String (optional) | `java.lang.String` | Application identifier. |
+| `barcode` | String (optional) | `java.lang.String` | Barcode value. |
+| `materialNumber` | String (optional) | `java.lang.String` | SAP material number. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `ManPhotoManagementSystem.adapters.sap:getPhotoNotification`
+
+**Package:** ManPhotoManagementSystem
+**Service Type:** WmSAP Adapter Service — RFC outbound call to SAP.
+
+This service is the SAP adapter wrapper that invokes an SAP RFC function to notify SAP about a photo associated with a material number. It is generated/managed by the webMethods SAP Adapter (WmSAP) and communicates over an RFC/BAPI connection to the configured SAP system.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Notes |
+|---|---|---|---|
+| Input | `$connectionName` | String (optional) | SAP adapter connection alias name. If not supplied, uses the default connection configured in the adapter service node. |
+| Input | `MATNR` | String | SAP material number — mapped from `getNotification/materialNumber`. |
+| Output | `MATNR` | String | Echoed back from the RFC call (deleted from pipeline in output map). |
+| Output | `RETURN` | Record (IData) | SAP standard RETURN structure. Contains at minimum `TYPE` (String: S/E/W/I/A) and `MESSAGE` (String). |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Connects to the SAP system using the WmSAP Adapter connection pool identified by `$connectionName` (or the node's default connection alias).
+- Invokes the configured SAP RFC function module (the specific RFC/BAPI name is embedded in the adapter service's node definition, not surfaced in the provided source files).
+- Passes `MATNR` as an import parameter to the RFC function.
+- Receives the `RETURN` export parameter, which follows the SAP BAPIRET2 or equivalent return structure convention.
+- The `TYPE` field in `RETURN` will be one of:
+  - `"S"` — Success
+  - `"E"` — Error
+  - `"W"` — Warning
+  - `"I"` — Information
+  - `"A"` — Abort
+- The `MESSAGE` field carries the human-readable message text from SAP.
+- Throws a webMethods service exception if the adapter connection fails or if the RFC call results in a hard transport/communication error.
+
+---
+
+## 5.2 `ManPhotoManagementSystem.error:errorHandler`
+
+**Package:** ManPhotoManagementSystem
+**Service Type:** Flow service (inferred from package/naming convention; full definition not provided in source files).
+
+This service centralises error handling for the ManPhotoManagementSystem package. It is invoked when the SAP RFC returns a `RETURN/TYPE = "E"`, indicating a business-level error reported by SAP.
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Notes |
+|---|---|---|---|
+| Input (from pipeline) | `ManPhotoManagementSystem.document:getNotification` | Document (recref) | Original notification document; provides context (e.g., `materialNumber`). |
+| Input (from pipeline) | `RETURN` | Record (IData) | SAP RETURN structure containing `TYPE`, `MESSAGE`, and other fields. |
+| Input (from pipeline) | `error` | String | Error description field present in the output map definition; populated by the error context. |
+| Output | `error` | String | Deleted from pipeline via MAPDELETE after handler completes. |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- The full internal implementation of `errorHandler` is not provided in the source files; the following is inferred from its usage context and the pipeline variables passed to it:
+- Receives the SAP `RETURN` record and the `getNotification` document as context.
+- Likely performs one or more of the following standard error-handling actions:
+  - Logs the SAP error details (TYPE, MESSAGE, material number).
+  - Potentially raises/rethrows a webMethods service exception to propagate the failure to the outer error-handling sequence.
+  - May write an error record to an error store or notification queue.
+- The `error` pipeline variable is cleaned up (deleted) from the pipeline after this service returns.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:debugLog` | Writes a structured log entry to the Integration Server log. Accepts `message` (String), `function` (String), and `level` (String: Fatal/Error/Warn/Info/Debug/Trace/Off). Used three times in this flow: inbound request logging (Info), success response logging (Info), and error logging (Error). |
+| `pub.flow:getLastError` | Retrieves the last unhandled exception from the IS pipeline error context. Populates `lastError` (typed as `pub.event:exceptionInfo`) containing the `error` message string and related exception metadata. |
+| `pub.flow:throwExceptionForRetry` | Re-throws the current exception to signal the IS runtime that the service invocation should be retried. Typically used in conjunction with a messaging trigger's retry configuration or a wrapping retry loop. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Created:** On service entry (from input signature) | Step 0 — Service entry (input pipeline) |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Read:** Field `materialNumber` accessed | Step 1 — Request log (MAPSET message variable substitution) |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Read:** Field `materialNumber` mapped to `MATNR` | Step 2 — SAP adapter INPUT map (MAPCOPY) |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Preserved:** Retained in output map | Step 2 — SAP adapter OUTPUT map |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Read:** `materialNumber` accessed | Step 3.3.2 — Success log (MAPSET message variable substitution) |
+| `ManPhotoManagementSystem.document:getNotification` | Document (recref: IData) | **Preserved:** Retained in errorHandler output map | Step 3.3.1 — errorHandler OUTPUT map |
+| `message` | String | **Created:** MAPSET in INPUT map | Step 1 — Request log INPUT map |
+| `function` | String | **Created:** MAPSET in INPUT map | Step 1 — Request log INPUT map |
+| `level` | String | **Created:** MAPSET in INPUT map | Step 1 — Request log INPUT map |
+| `message`, `function`, `level` | String | **Deleted:** MAPDELETE in OUTPUT map | Step 1 — Request log OUTPUT map (post-invocation cleanup) |
+| `MATNR` | String | **Created:** MAPCOPY from `getNotification/materialNumber` | Step 2 — SAP adapter INPUT map |
+| `MATNR` | String | **Deleted:** MAPDELETE in OUTPUT map | Step 2 — SAP adapter OUTPUT map (post-invocation cleanup) |
+| `RETURN` | Record (IData) | **Created:** Returned from SAP RFC call | Step 2 — SAP adapter OUTPUT map |
+| `RETURN/TYPE` | String | **Read:** Evaluated as BRANCH switch | Step 3 — BRANCH on `RETURN/TYPE` |
+| `error` | String | **Present in output map context** | Step 3.3.1 — errorHandler OUTPUT map |
+| `error` | String | **Deleted:** MAPDELETE in OUTPUT map | Step 3.3.1 — errorHandler OUTPUT map (post-invocation cleanup) |
+| `message`, `function`, `level` | String | **Created/Deleted:** MAPSET → MAPDELETE (within same INVOKE) | Step 3.3.2 — Success log INPUT/OUTPUT maps |
+| `lastError` | Record (recref: `pub.event:exceptionInfo`) | **Created:** Populated by `pub.flow:getLastError` | Step 4 — Outer sequence: getLastError |
+| `lastError/error` | String | **Read:** MAPCOPY to `message` for log | Step 5 — Outer sequence: error log INPUT map |
+| `message`, `function`, `level` | String | **Created/Deleted:** MAPSET → MAPDELETE | Step 5 — Outer sequence: error log INPUT/OUTPUT maps |
+| `retry` | String | **Created:** MAPSET to `"TRUE"` | Step 6 — Standalone MAP (Hardcode Retry) |
+| `retry` | String | **Read:** Evaluated as BRANCH switch | Step 7 — Top-level BRANCH on `retry` |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 SAP Business Error — RETURN TYPE "E"
+
+| Attribute | Detail |
+|---|---|
+| Trigger | SAP RFC returns a `RETURN` record with `TYPE = "E"` (SAP-reported business or application error) |
+| Detection Mechanism | `BRANCH SWITCH="/RETURN/TYPE"` with branch name `"E"` |
+| Action | Execute SEQUENCE `NAME="E"` (EXIT-ON="FAILURE") |
+| Service Called | `ManPhotoManagementSystem.error:errorHandler` |
+| Pipeline Context | `getNotification` document, `RETURN` record, `error` string |
+| Post-Handler Cleanup | `error` field deleted from pipeline via MAPDELETE |
+| Result / Outcome | Error is handled internally by `errorHandler`; if `errorHandler` itself throws an exception, the inner sequence fails and control passes to the outer error sequence (Step 4–6) |
+
+---
+
+## 8.2 Unhandled / Infrastructure Exception — Outer Catch Sequence
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception thrown during the primary inner SEQUENCE (e.g., SAP adapter connection failure, `errorHandler` failure, network timeout) |
+| Detection Mechanism | Outer SEQUENCE `EXIT-ON="DONE"` — executes when inner sequence terminates for any reason; `pub.flow:getLastError` captures the thrown exception |
+| Action | Log error at `Error` level; set `retry = "TRUE"` flag in pipeline |
+| Service Called | `pub.flow:getLastError`, `pub.flow:debugLog` (Error level) |
+| Log Message | Content of `lastError/error` (exception message string), function = `"Photo Notification"` |
+| Post-Log Cleanup | `message`, `function`, `level` deleted from pipeline |
+| Result / Outcome | `retry` variable set to `"TRUE"` in pipeline; flow continues to retry branch |
+
+---
+
+## 8.3 Retry Trigger
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Pipeline variable `retry` equals `"TRUE"` (set unconditionally in the outer error sequence) |
+| Detection Mechanism | `BRANCH SWITCH="/retry"` with branch name `"TRUE"` |
+| Action | Invoke `pub.flow:throwExceptionForRetry` |
+| Service Called | `pub.flow:throwExceptionForRetry` |
+| Result / Outcome | Re-throws the last exception to the IS runtime; if invoked from a messaging trigger or adapter listener with retry configured, the message will be requeued for re-delivery. If invoked synchronously (e.g., REST call), the exception propagates to the HTTP response layer as a 500-class error. |
+| Note | `retry_max = 0` in the `node.ndf` service configuration means no automatic IS-level retries are configured at the service level. Retry behaviour depends entirely on the calling trigger or infrastructure layer. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 SAP Adapter Connection
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Adapter | WmSAP (webMethods SAP Adapter) | Must be installed and licensed on the IS instance |
+| Connection Alias / Name | Must match the `$connectionName` expected by `ManPhotoManagementSystem.adapters.sap:getPhotoNotification` | The specific alias name is embedded in the adapter service node (not exposed in provided source). Confirm via WmSAP Adapter configuration in IS Administrator. |
+| SAP Host | SAP application server hostname or message server hostname | Configure in WmSAP connection pool settings |
+| SAP System Number | Two-digit SAP system number (e.g., `00`) | Required for direct RFC connection |
+| SAP Client | SAP client number (e.g., `100`) | Required for RFC logon |
+| SAP Logon User | RFC-authorised SAP user account | Must have authorisation to execute the target RFC function module |
+| SAP Logon Password | Password for RFC user | Store in IS password alias or encrypted connection setting |
+| SAP Language | Logon language (e.g., `EN`) | Determines language of SAP RETURN messages |
+| Connection Pool Size | Minimum/maximum connections | Tune based on expected throughput |
+| SAP RFC Function Module Name | The specific RFC/BAPI invoked by `getPhotoNotification` | Embedded in adapter service node; verify in IS Developer/Designer |
+
+---
+
+## 9.2 webMethods IS Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `ManPhotoManagementSystem` | Must be deployed and enabled on the IS instance |
+| IS Version | Compatible with `svc_sigtype = java 3.5`, Flow version 3.0 | webMethods IS 9.x or later recommended |
+| WmSAP Package | Must be installed and enabled | Dependency for adapter services under `ManPhotoManagementSystem.adapters.sap` |
+| pub.flow services | Provided by the IS built-in `WmPublic` package | Always available on standard IS installations |
+| pub.event:exceptionInfo | Document type from `WmPublic` package | Used as recref for `lastError`; must be available |
+
+---
+
+## 9.3 Expected Inbound Request Format
+
+The service accepts a pipeline-injected document `ManPhotoManagementSystem.document:getNotification`. When invoked via HTTP REST, the caller should supply the following JSON body:
+
+```json
+{
+  "ManPhotoManagementSystem.document:getNotification": {
+    "materialNumber": "000000000040001234"
+  }
+}
+```
+
+> **Note:** The document type is referenced by its fully qualified namespace name in the pipeline. The `_env` field (Broker envelope) is optional and only required when the document is delivered via webMethods Messaging/Broker.
+
+---
+
+## 9.4 Logging Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `pub.flow:debugLog` availability | Standard IS built-in; no additional configuration required | Log entries appear in IS server log and/or custom log appender if configured |
+| Log Level | `Info` for normal flow; `Error` for exception path | Log level filtering is controlled by the IS server log settings |
+| Log Function Tag | `"Photo Notification"` | Hardcoded; can be used to filter log entries by function name in log analysis tools |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Define input contract:** Accept a request payload containing a `materialNumber` string field (minimum required input). Map this to the SAP RFC import parameter `MATNR`.
+2. **Implement request logging:** Before calling the target system, emit an `Info`-level log entry with the message `"PhotoNotification is subscribed to be sent to SAP <materialNumber>"` and a function tag of `"Photo Notification"`.
+3. **Invoke SAP RFC:** Call the SAP RFC function corresponding to the `getPhotoNotification` operation (identify the exact RFC/BAPI name from the WmSAP adapter service node). Pass `MATNR` as the import parameter. Receive the `RETURN` structure as export parameter.
+4. **Evaluate SAP RETURN TYPE:** Inspect the `TYPE` field of the SAP `RETURN` structure:
+   - If `TYPE = "E"`: Route to error handling logic (Step 5).
+   - All other values (`"S"`, `"W"`, `"I"`, `"A"`): Route to success logging (Step 6).
+5. **Implement error-path handling:** When SAP reports `TYPE = "E"`, invoke the equivalent of `errorHandler` — log or raise an application-level error, using the `RETURN` record and the originating `materialNumber` as context.
+6. **Implement success logging:** Log an `Info`-level entry with message `"PhotoNotification sent to SAP successfully. <RETURN/MESSAGE>. <materialNumber>"` and function tag `"Photo Notification"`.
+7. **Implement exception/catch handler:** Wrap the primary logic in a try/catch block. On any unhandled exception:
+   a. Retrieve the exception message.
+   b. Log an `Error`-level entry with the exception message and function tag `"Photo Notification"`.
+   c. Set a retry indicator.
+8. **Implement retry signal:** If the retry indicator is set (i.e., an unhandled exception occurred), re-throw or re-propagate the exception to the calling infrastructure to trigger retry handling.
+9. **Pipeline cleanup:** Ensure that transient working variables (`message`, `function`, `level`, `MATNR`, `retry`, `error`) are removed from the output pipeline after each logical step. Only `RETURN` and `getNotification` document should persist across steps as required.
+10. **Stateless execution:** The service must be implemented as stateless — no session or instance state should be maintained between invocations.
+11. **No input/output validation:** Input and output schema validation is explicitly disabled in the current implementation. The rebuild should replicate this unless explicitly adding validation as an enhancement.
+12. **Audit on error only:** Implement audit/observability recording on error events only; do not audit start or stop execution events by default.
+
+## 10.2 Key Business Rules
+
+- **Material Number is the key correlation field:** The `materialNumber` from the inbound notification is the sole business key used to identify the SAP material record to be updated. It must be passed as-is to SAP `MATNR`.
+- **SAP RETURN/TYPE drives branching:** The integration explicitly checks only for `TYPE = "E"` as an error condition. All other RETURN types (including `"S"` success, `"W"` warning, `"I"` information, `"A"` abort) are treated as non-error paths and logged as success. **If SAP `"A"` (abort) type is a concern, additional branching logic should be considered in the rebuild.**
+- **Retry is unconditionally triggered on any unhandled exception:** The `retry = "TRUE"` flag is set without any conditional logic — any exception in the primary processing block will result in a retry signal. This means transient infrastructure errors (e.g., SAP connection timeout) and permanent errors (e.g., missing material) are treated identically from a retry perspective.
+- **The `retry_max` platform-level setting is 0:** Platform-level automatic retries are disabled. Retry behaviour is entirely dependent on the calling trigger/infrastructure (e.g., webMethods Messaging trigger retry count, or external orchestration layer).
+- **MATNR is cleaned up from the pipeline post-SAP call:** The `MATNR` field echoed back from SAP is explicitly deleted from the pipeline. It should not appear in any response or downstream variable.
+- **Log function tag is fixed as `"Photo Notification"`:** This tag is hardcoded and consistent across all log entries within this flow (request, success, error). Any monitoring/alerting rules that filter by this tag should be preserved in the target platform.
+- **No output document is returned to the caller:** This service has an empty `sig_out`. The integration is fire-and-forward from the caller's perspective; the caller receives no structured response payload.
+- **Audit is configured for error events only:** Normal successful executions are not audited at the IS audit level; only error events trigger audit recording.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `processNotifyToSap` (top-level service) | `ManPhotoManagementSystem` | Flow service — entry point |
+| `ManPhotoManagementSystem.adapters.sap:getPhotoNotification` | `ManPhotoManagementSystem` | WmSAP Adapter service — outbound SAP RFC call |
+| `ManPhotoManagementSystem.error:errorHandler` | `ManPhotoManagementSystem` | Flow service — custom error handler |
+| `ManPhotoManagementSystem.document:getNotification` | `ManPhotoManagementSystem` | IS Document Type — input payload; publishable (Broker event type defined) |
+| `ManPhotoManagementSystem.document:barcodeDetailsRequest` | `ManPhotoManagementSystem` | IS Document Type — package document (not used in this flow) |
+| `ManPhotoManagementSystem.document:barcodeDetailsResponse` | `ManPhotoManagementSystem` | IS Document Type — package document (not used in this flow) |
+| `ManPhotoManagementSystem.document:getPhotoURLRequest` | `ManPhotoManagementSystem` | IS Document Type — package document (not used in this flow) |
+| `ManPhotoManagementSystem.document:getPhotoURLResponse` | `ManPhotoManagementSystem` | IS Document Type — package document (not used in this flow) |
+| `pub.flow:debugLog` | `WmPublic` | IS built-in — structured logging |
+| `pub.flow:getLastError` | `WmPublic` | IS built-in — retrieve last exception |
+| `pub.flow:throwExceptionForRetry` | `WmPublic` | IS built-in — re-throw for retry |
+| `pub.event:exceptionInfo` | `WmPublic` | IS Document Type — exception info structure (recref for `lastError`) |
+| `pub.publish:envelope` | `WmPublic` | IS Document Type — Broker envelope (recref for `_env` in `getNotification`) |
+| WmSAP Adapter | `WmSAP` | webMethods SAP Adapter package — required for all `adapters.sap` services |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for `processNotifyToSap`, showing all participants — the inbound caller, the webMethods IS flow service, the SAP Adapter, the SAP system, the error handler, and the IS logging infrastructure. The outer error-handling sequence is shown as a conditional path triggered only on unhandled exceptions.
+
+The flow is **synchronous throughout**: the caller blocks until the flow completes (or throws), and the SAP RFC call is a blocking synchronous operation over the WmSAP Adapter connection pool.
+
+```
+Caller                    IS: processNotifyToSap          IS: debugLog       IS: SAP Adapter              SAP System         IS: errorHandler
+  |                               |                           |                    |                            |                     |
+  |--- HTTP Request ------------->|                           |                    |                            |                     |
+  |    (getNotification:          |                           |                    |                            |                     |
+  |     materialNumber)           |                           |                    |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                    [SEQUENCE EXIT-ON=FAILURE]             |                    |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                               |--- debugLog(Info) ------->|                   |                            |                     |
+  |                               |   message: "PhotoNotification is              |                            |                     |
+  |                               |   subscribed to be sent to SAP <MATNR>"       |                            |                     |
+  |                               |<-- (log written) ---------|                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                               |--- invoke getPhotoNotification --------------->|                            |                     |
+  |                               |   INPUT: MATNR = materialNumber               |                            |                     |
+  |                               |                           |                    |--- RFC Call (MATNR) ------>|                     |
+  |                               |                           |                    |                            |                     |
+  |                               |                           |                    |<-- RETURN{TYPE, MESSAGE} --|                     |
+  |                               |<-- OUTPUT: RETURN{TYPE, MESSAGE} -------------|                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                    [BRANCH on RETURN/TYPE]                |                    |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                  (TYPE == "E")|                           |                    |                            |                     |
+  |                               |-------------------------------------------------------------------- invoke errorHandler -------->|
+  |                               |   (getNotification, RETURN, error)            |                            |                     |
+  |                               |<------------------------------------------------------------------- (error handled) ------------|
+  |                               |                           |                    |                            |                     |
+  |                  (TYPE != "E")|                           |                    |                            |                     |
+  |  [$default path]              |--- debugLog(Info) ------->|                   |                            |                     |
+  |                               |   message: "PhotoNotification sent to SAP     |                            |                     |
+  |                               |   successfully. <RETURN/MESSAGE>. <MATNR>"    |                            |                     |
+  |                               |<-- (log written) ---------|                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                    [SEQUENCE EXIT-ON=DONE — outer error handler]               |                            |                     |
+  |                    (executes only on unhandled exception)  |                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                               |--- getLastError --------->|  (internal IS call)|                           |                     |
+  |                               |<-- lastError{error} ------|                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                               |--- debugLog(Error) ------->|                  |                            |                     |
+  |                               |   message: lastError/error |                  |                            |                     |
+  |                               |<-- (log written) ---------|                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                               | [SET retry = "TRUE"]      |                    |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |                    [BRANCH on retry == "TRUE"]            |                    |                            |                     |
+  |                               |--- throwExceptionForRetry |                   |                            |                     |
+  |                               |   (re-throw to IS runtime)|                   |                            |                     |
+  |                               |                           |                    |                            |                     |
+  |<-- HTTP Response (or Exception propagated) --------------|                    |                            |                     |
+  |                               |                           |                    |                            |                     |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following ASCII tree represents the complete nested `FLOW`/`SEQUENCE`/`BRANCH`/`INVOKE`/`MAP` structure of `processNotifyToSap/flow.xml` as defined in the source, with `EXIT-ON` conditions and key comments annotated inline.
+
+```
+FLOW [VERSION=3.0, CLEANUP=true]
+│
+├── SEQUENCE [EXIT-ON="FAILURE"]  ← Primary business logic (TRY block)
+│   │
+│   ├── INVOKE: pub.flow:debugLog  ← "Log the request"
+│   │   ├── MAP MODE="INPUT"
+│   │   │   ├── MAPSET: /level    = "Info"          (hardcoded)
+│   │   │   ├── MAPSET: /function = "Photo Notification"  (hardcoded)
+│   │   │   └── MAPSET: /message  = "PhotoNotification is subscribed to be sent
+│   │   │                            to SAP %getNotification/materialNumber%"
+│   │   │                                           (variable substitution)
+│   │   └── MAP MODE="OUTPUT"
+│   │       ├── MAPDELETE: /message
+│   │       ├── MAPDELETE: /function
+│   │       └── MAPDELETE: /level
+│   │
+│   ├── INVOKE: ManPhotoManagementSystem.adapters.sap:getPhotoNotification
+│   │   │       ← "Call the SAP adapter"
+│   │   ├── MAP MODE="INPUT"
+│   │   │   └── MAPCOPY: getNotification/materialNumber → /MATNR
+│   │   └── MAP MODE="OUTPUT"
+│   │       └── MAPDELETE: /MATNR
+│   │           (RETURN record retained in pipeline)
+│   │
+│   └── BRANCH [SWITCH="/RETURN/TYPE"]
+│       │
+│       ├── SEQUENCE [NAME="E", EXIT-ON="FAILURE"]  ← SAP Error path
+│       │   └── INVOKE: ManPhotoManagementSystem.error:errorHandler  ← "--"
+│       │       └── MAP MODE="OUTPUT"
+│       │           └── MAPDELETE: /error
+│       │
+│       └── SEQUENCE [NAME="$default", EXIT-ON="FAILURE"]  ← Success path
+│           └── INVOKE: pub.flow:debugLog  ← "Log Response"
+│               ├── MAP MODE="INPUT"
+│               │   ├── MAPSET: /level    = "Info"        (hardcoded)
+│               │   ├── MAPSET: /function = "Photo Notification"  (hardcoded)
+│               │   └── MAPSET: /message  = "PhotoNotification sent to SAP
+│               │                            successfully. %RETURN/MESSAGE%.
+│               │                            %getNotification/materialNumber%"
+│               │                                         (variable substitution)
+│               └── MAP MODE="OUTPUT"
+│                   ├── MAPDELETE: /function
+│                   ├── MAPDELETE: /level
+│                   └── MAPDELETE: /message
+│
+├── SEQUENCE [EXIT-ON="DONE"]  ← Outer error/catch handler (runs on exception)
+│   │
+│   ├── INVOKE: pub.flow:getLastError  ← "Get latest error"
+│   │   (populates lastError/pub.event:exceptionInfo in pipeline)
+│   │
+│   ├── INVOKE: pub.flow:debugLog  ← "Log error response"
+│   │   ├── MAP MODE="INPUT"
+│   │   │   ├── MAPSET:  /function = "Photo Notification"  (hardcoded)
+│   │   │   ├── MAPSET:  /level    = "Error"               (hardcoded)
+│   │   │   └── MAPCOPY: /lastError/error → /message
+│   │   └── MAP MODE="OUTPUT"
+│   │       ├── MAPDELETE: /message
+│   │       ├── MAPDELETE: /function
+│   │       └── MAPDELETE: /level
+│   │
+│   └── MAP [MODE="STANDALONE"]  ← "Hardcode Retry"
+│       └── MAPSET: /retry = "TRUE"  (hardcoded string)
+│
+└── BRANCH [SWITCH="/retry"]  ← Top-level retry trigger
+    │
+    └── INVOKE [NAME="TRUE"]: pub.flow:throwExceptionForRetry
+        (executes only when retry == "TRUE")
+```
+
+---
+
+*— End of Design Document —*

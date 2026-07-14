@@ -1,0 +1,12 @@
+Package,Service Name,Full Qualified Name,Entry Point,Protocol(s),Integration Pattern,Pattern Description
+FoodClassifierPub,classifyFoodFromFile,FoodClassifierPub.services:classifyFoodFromFile,Yes,JMS,Pub/Sub,Publishes or subscribes to messages via a messaging broker (JMS/WMQ).
+FoodClassifierPub,receiveClassifyFoods,FoodClassifierPub.services:receiveClassifyFoods,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManExternalPhotoProcessingProvider,addManheimPhotos,ManExternalPhotoProcessingProvider.service:addManheimPhotos,Yes,Internal,Pub/Sub,Publishes or subscribes to messages via a messaging broker (JMS/WMQ).
+ManExternalProcessingConsumer,_post,ManExternalProcessingConsumer.service:_post,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManPhotoManagementSystem,_get,ManPhotoManagementSystem.service.Barcode:_get,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManPhotoManagementSystem,_get,ManPhotoManagementSystem.service.PhotoNotify:_get,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManPhotoManagementSystem,_post,ManPhotoManagementSystem.service.FetchURL:_post,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManPhotoManagementSystem,processNotifyToSap,ManPhotoManagementSystem.process:processNotifyToSap,Yes,Internal,Request / Response,Synchronous call — caller sends a request and waits for a structured response.
+ManRegCustRealTimeProvider,registerCustomer,ManRegCustRealTimeProvider.service:registerCustomer,Yes,XML,Pub/Sub,Publishes or subscribes to messages via a messaging broker (JMS/WMQ).
+ManRegCustRealTimeSAPConsumer,getEquifaxVerification,ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification,Yes,Internal,Request / Response,Synchronous service — receives input and returns output to the caller.
+manSapWebPlatformProvider,dataLoad,manSapWebPlatformProvider.service:dataLoad,Yes,XML,Request / Response,Synchronous service — receives input and returns output to the caller.

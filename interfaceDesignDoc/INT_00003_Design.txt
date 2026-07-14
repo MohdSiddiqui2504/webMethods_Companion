@@ -1,0 +1,789 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `KS.ERP:getAndPublishItemMasterById`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00003 |
+| Source Package | KsErpItemMasterMessaging |
+| Source Service | getAndPublishItemMasterById |
+| Source System | External Application |
+| FQN (Top-Level Service) | KS.ERP:getAndPublishItemMasterById |
+| Protocol(s) | HTTP REST (inbound: DELETE / GET / PATCH / POST / PUT); webMethods Broker (outbound) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT |
+| Internal Call Chain | getAndPublishItemMasterById → publishShowItemMaster → getItemMasterById → logPipelineinAudit |
+| End-to-End Flow Description | SOURCE (KsErpItemMasterMessaging): The 'getAndPublishItemMasterById' service is the top-level entry point. INTERNAL CHAIN: getAndPublishItemMasterById → publishShowItemMaster → getItemMasterById → logPipelineinAudit. TARGET SYSTEM: Internal / IS Pipeline |
+| Target / End Service | KS.ERP:getAndPublishItemMasterById |
+| Target System | Internal / IS Pipeline |
+| Target Endpoint | *(not specified)* |
+| Dependent Package(s) | KsErpCommon, KsErpItemMaster, KsErpItemMasterMessaging |
+| Audit Level | off *(service-level `audit_level`)*; auditoption = 1 (stop execution + on error) |
+| Retry Max | 0 |
+| Circuit Breaker | Disabled |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+`KS.ERP:getAndPublishItemMasterById` is the top-level orchestration service for retrieving a specific Item Master record by its unique identifier and subsequently publishing that record to downstream subscribers via the webMethods Broker. It acts as a synchronous HTTP REST entry point: an external application (or internal consumer) submits a request carrying an `itemMasterId`, and the service returns a structured result indicating success or failure.
+
+The integration fulfils two distinct responsibilities in a single atomic invocation:
+
+1. **Retrieval** — delegates to `KS.ERP:getItemMasterById` to fetch the full `ItemMaster` document from the back-end ERP data source.
+2. **Publication** — if retrieval succeeds (result code = 0), delegates to `KS.ERP:publishShowItemMaster` to publish a `ShowItemMaster` document onto the webMethods Broker, making the data available to all interested downstream subscribers.
+
+Audit information is captured on both the input side (`itemMasterId`) and the output side (`resultCode`, `resultDescription`, `businessContext`). In all failure paths — whether a business-level error code returned by a child service or an unexpected runtime exception — the service catches the error, populates the result document with a transient-error code (`-1`) and a descriptive message, invokes `KS.commons:logPipelineinAudit` for audit trail purposes, and returns gracefully to the caller without re-throwing the exception.
+
+## 1.2 Service Description from Source
+
+> *(The `node_comment` field in `node.ndf` is empty — no developer description text was provided in the source file.)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Initialise result document** — A `MAP (Init)` step sets `getAndPublishItemMasterByIdResult.code = 1` (Initialized), `description = "Initialized"`, and `businessContext = "itemMasterId=<itemMasterId>,someOtherKey=SomeOtherValue"` using variable substitution on the inbound `itemMasterId`.
+2. **Set custom context ID** — Invokes `pub.flow:setCustomContextID` with `id = "getAndPubItemId_<itemMasterId>"` to tag the execution context for tracing; the generated `id` field is then deleted from the pipeline.
+3. **TRY block opens** — A `SEQUENCE (EXIT-ON=FAILURE, FORM=TRY)` wraps all main business logic.
+4. **Retrieve Item Master** — Invokes `KS.ERP:getItemMasterById` with the current pipeline (containing `itemMasterId`). Returns `ShowItemMaster` (typed as `KS.ERP:ItemMaster`) and `getItemMasterByTypeResult` (typed as `KS.commons:resultType`).
+5. **Simulate exception (MAP)** — A standalone MAP labelled "Simulate exception" calls the inline service `pub.math:divideInts` with `num1=1` and `num2=0`, intentionally producing a divide-by-zero exception to exercise the CATCH handler. The result `value` is captured in the pipeline.
+6. **BRANCH on `getItemMasterByTypeResult/code`** — Evaluates the retrieval result code:
+   - **Case `"0"` (success)** — Enters a nested `SEQUENCE`:
+     - Invokes `KS.ERP:publishShowItemMaster`, mapping `ShowItemMaster (KS.ERP:ItemMaster)` → `ShowItemMasterToPublish (KS.ERP:ShowItemMaster)`.
+     - **Inner BRANCH on `publishShowItemMasterResult/code`**:
+       - **Case `"0"` (publish success)** — Sets `getAndPublishItemMasterByIdResult.code = 0` and `description = "ItemMaster(itemMasterId=<itemMasterId>) obtained and published successfully."`.
+       - **`$default`** — Sets `getItemMasterByTypeResult.code = -1` and `description = "the publish service returned an error"`.
+   - **No other explicit cases defined** — any non-zero retrieval result falls through without explicit handling within the TRY block.
+7. **CATCH block** — If any exception is thrown within the TRY block:
+   - Invokes `pub.flow:getLastError` to retrieve the `lastError` (`pub.event:exceptionInfo`) document.
+   - Sets `getAndPublishItemMasterByIdResult.code = -1` and `description = "Unexpected exception caught"`.
+   - Copies `lastError` into `getAndPublishItemMasterByIdResult.caughtErrors[0]` and deletes `lastError` from the pipeline.
+   - Invokes `KS.commons:logPipelineinAudit` to write the pipeline state to the audit log.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `itemMasterId` | `String` | The unique identifier of the Item Master record to retrieve and publish. Required; non-nullable (`nillable=false`). |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `getAndPublishItemMasterByIdResult` | Record (`KS.commons:resultType`) | Structured result document indicating the outcome of the operation. Contains `code` (integer as string), `description` (string), `businessContext` (string), and optionally `caughtErrors[0]` (`pub.event:exceptionInfo`) on failure. Wrapper type: IData; `rec_closed=true`. |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (`svc_type=flow`, `svc_subtype=default`) |
+| Signature Type | `java 3.5` |
+| Stateless | `yes` |
+| Audit Level (service-level) | `off` |
+| Audit Option (auditoption) | `1` — audits on stop execution and on error |
+| Audit: Start Execution | `false` |
+| Audit: Stop Execution | `true` |
+| Audit: On Error | `true` |
+| Audit Document Data | `2` |
+| Audited Input Fields | `itemMasterId` → label `"itemMasterId"` |
+| Audited Output Fields | `getAndPublishItemMasterByIdResult/description` → `"resultDescription"`; `/code` → `"resultCode"`; `/businessContext` → `"businessContext"` |
+| Retry Max | `0` |
+| Retry Interval | `0` |
+| Circuit Breaker | Disabled (`enabled=false`); failure threshold=5; timeout=60 s; reset=300 s |
+| Concurrent Request Limit | Disabled; max=20 |
+| Allowed HTTP Methods | GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, TRACE |
+| Caching | `no` |
+| Prefetch | `no` |
+| Pipeline Cleanup (`CLEANUP`) | `true` |
+| Input Validation | `none` (`svc_in_validator_options=none`) |
+| Output Validation | `none` (`svc_out_validator_options=none`) |
+| Pipeline Option | `1` |
+| Is Public | `false` |
+| System Service | `no` |
+| Check Internal ACLs | `no` |
+| iContext Policy | `$null` |
+
+---
+
+# 3. Detailed Flow Logic
+
+The flow is structured as a linear preamble (initialisation and context tagging) followed by a single top-level TRY/CATCH (`SEQUENCE FORM=TRY` / `SEQUENCE FORM=CATCH`) block that encapsulates all business logic. Within the TRY block, a nested BRANCH dispatches on the retrieval result code, and a further inner BRANCH dispatches on the publish result code. The CATCH block is unconditional — any exception thrown anywhere inside the TRY block transfers control there. The `FLOW` element carries `CLEANUP="true"`, meaning the IS engine will clean up pipeline variables on completion.
+
+---
+
+### 3.1 Step 1 — Init MAP (Standalone)
+
+**Type:** MAP (STANDALONE)
+
+**Purpose:** Initialises the output result document in the pipeline before any business logic executes, so the caller always receives a populated `getAndPublishItemMasterByIdResult` regardless of what happens downstream.
+
+**Input mappings (MAPTARGET fields):**
+- `itemMasterId` — declared as a string field (brings it into MAP scope from the inbound pipeline).
+- `getAndPublishItemMasterByIdResult` — record reference to `KS.commons:resultType`.
+
+**Setter operations:**
+
+| Setter Target | Value | Variable Substitution | Notes |
+|---|---|---|---|
+| `getAndPublishItemMasterByIdResult/code` | `"1"` | No | Sentinel value meaning "Initialized" |
+| `getAndPublishItemMasterByIdResult/description` | `"Initialized"` | No | Human-readable init state |
+| `getAndPublishItemMasterByIdResult/businessContext` | `"itemMasterId=%itemMasterId%,someOtherKey=SomeOtherValue"` | Yes — `%itemMasterId%` resolved at runtime | Composite business context key-value string |
+
+**Output variables captured:** `getAndPublishItemMasterByIdResult` (populated), `itemMasterId` (preserved in pipeline).
+
+---
+
+### 3.2 Step 2 — INVOKE pub.flow:setCustomContextID
+
+**Type:** INVOKE (built-in)
+
+**Purpose:** Associates a human-readable, business-meaningful tracing ID with the current IS execution context, enabling log correlation and execution monitoring.
+
+**Input MAP:**
+
+| Source (Setter) | Target Field | Variable Substitution | Value |
+|---|---|---|---|
+| Literal with variable | `/id` | Yes — `%itemMasterId%` | `"getAndPubItemId_<itemMasterId>"` |
+
+**Output MAP:**
+
+| Action | Field | Notes |
+|---|---|---|
+| MAPDELETE | `/id` | Removes the `id` field from the pipeline after the call — keeps the pipeline clean. |
+
+**Business logic:** The context ID follows the pattern `getAndPubItemId_{itemMasterId}`, making it trivial to search IS logs or audit records for all executions associated with a specific item.
+
+---
+
+### 3.3 Step 3 — SEQUENCE TRY Block (EXIT-ON=FAILURE)
+
+**Type:** SEQUENCE (FORM=TRY, EXIT-ON=FAILURE)
+
+**Purpose:** Wraps the complete business logic. Any unhandled exception within this sequence transfers control to the sibling CATCH sequence (Step 7). `EXIT-ON=FAILURE` means the sequence halts and exits on the first failing step.
+
+---
+
+### 3.4 Step 3.1 — INVOKE KS.ERP:getItemMasterById
+
+**Type:** INVOKE (custom service)
+
+**Purpose:** Retrieves the full `ItemMaster` record for the given `itemMasterId` from the ERP back-end data source.
+
+**Input MAP:** No explicit field mappings defined in the `MAP MODE="INPUT"` block — the service consumes `itemMasterId` directly from the current pipeline as-is.
+
+**Expected output variables produced (inferred from downstream pipeline usage):**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `ShowItemMaster` | Record (`KS.ERP:ItemMaster`) | The retrieved Item Master document |
+| `getItemMasterByTypeResult` | Record (`KS.commons:resultType`) | Result indicator; `code=0` on success |
+
+---
+
+### 3.5 Step 3.2 — MAP "Simulate exception" (Standalone — contains inline MAPINVOKE)
+
+**Type:** MAP (STANDALONE), labelled "Simulate exception"
+
+**Purpose:** This step intentionally triggers a divide-by-zero arithmetic exception using the inline invocation of `pub.math:divideInts` with `num1=1` and `num2=0`. This is a **test/development artefact** embedded in the flow to exercise and validate the CATCH error-handling path.
+
+> ⚠️ **Important Note:** This step will **always throw a runtime exception** (`java.lang.ArithmeticException: / by zero`) when executed, causing the TRY block to exit immediately and transfer control to the CATCH handler. In a production deployment this step should be reviewed and removed or disabled.
+
+**Inline MAPINVOKE detail:**
+
+| Attribute | Value |
+|---|---|
+| Service invoked | `pub.math:divideInts` |
+| `num1` (input) | `1` (literal) |
+| `num2` (input) | `0` (literal) |
+| Output mapped | `value` ← `/value` from divideInts result |
+
+**Pipeline state visible to this MAP (MAPTARGET includes):** `itemMasterId`, `getAndPublishItemMasterByIdResult`, `ShowItemMaster`, `getItemMasterByTypeResult`, `value`.
+
+---
+
+### 3.6 Step 3.3 — BRANCH on `/getItemMasterByTypeResult/code`
+
+**Type:** BRANCH (SWITCH on string value of `getItemMasterByTypeResult/code`)
+
+**Purpose:** Routes execution based on whether the Item Master retrieval succeeded. Only a code of `"0"` is explicitly handled.
+
+| Branch Case | Condition | Action |
+|---|---|---|
+| `"0"` | Retrieval succeeded | Enter nested SEQUENCE (Steps 3.3.1–3.3.3) |
+| *(no $default defined at this level)* | Any other value | No explicit action — falls through silently |
+
+---
+
+### 3.6.1 Step 3.3.1 — INVOKE KS.ERP:publishShowItemMaster (inside BRANCH case "0")
+
+**Type:** INVOKE (custom service)
+
+**Purpose:** Publishes the retrieved Item Master data to the webMethods Broker as a `ShowItemMaster` document, making it available to all registered subscribers.
+
+**Input MAP — field copy:**
+
+| Source Field | Source Type | Target Field | Target Type |
+|---|---|---|---|
+| `ShowItemMaster` | `KS.ERP:ItemMaster` | `ShowItemMasterToPublish` | `KS.ERP:ShowItemMaster` |
+
+This is a direct document-type copy (`MAPCOPY`), mapping the retrieved `ItemMaster` record into the `ShowItemMaster` publishable document format.
+
+**Output MAP:** Empty — outputs remain in pipeline as produced.
+
+**Expected output variables:**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `publishShowItemMasterResult` | Record (`KS.commons:resultType`) | Publish operation result; `code=0` on success |
+
+---
+
+### 3.6.2 Step 3.3.2 — BRANCH on `/publishShowItemMasterResult/code`
+
+**Type:** BRANCH (SWITCH on string value of `publishShowItemMasterResult/code`)
+
+**Purpose:** Evaluates whether the Broker publish operation succeeded and sets the top-level result document accordingly.
+
+| Branch Case | Condition | Action |
+|---|---|---|
+| `"0"` | Publish succeeded | MAP: set `getAndPublishItemMasterByIdResult.code = 0`, `description = "ItemMaster(itemMasterId=<itemMasterId>) obtained and published successfully."` |
+| `"$default"` | Publish returned non-zero | MAP: set `getItemMasterByTypeResult.code = -1`, `description = "the publish service returned an error"` |
+
+**Branch case "0" — MAP setters:**
+
+| Target Field | Value | Variable Substitution |
+|---|---|---|
+| `getAndPublishItemMasterByIdResult/code` | `"0"` | No |
+| `getAndPublishItemMasterByIdResult/description` | `"ItemMaster(itemMasterId=%itemMasterId%) obtained and published successfully."` | Yes |
+
+**Branch case "$default" — MAP setters:**
+
+| Target Field | Value | Variable Substitution |
+|---|---|---|
+| `getItemMasterByTypeResult/code` | `"-1"` | No |
+| `getItemMasterByTypeResult/description` | `"the publish service returned an error"` | No |
+
+> **Note:** In the `$default` case, the setter writes to `getItemMasterByTypeResult` rather than `getAndPublishItemMasterByIdResult`. This means the top-level output result document is **not updated** on publish failure within this path — this appears to be a defect or an incomplete implementation that should be reviewed.
+
+---
+
+### 3.7 Step 4 — SEQUENCE CATCH Block (EXIT-ON=FAILURE)
+
+**Type:** SEQUENCE (FORM=CATCH, EXIT-ON=FAILURE)
+
+**Purpose:** Catches any exception propagated from the TRY block (including the intentional divide-by-zero from Step 3.2). Retrieves error details, populates the result document with failure information, and writes an audit record.
+
+---
+
+### 3.7.1 Step 4.1 — INVOKE pub.flow:getLastError
+
+**Type:** INVOKE (built-in)
+
+**Purpose:** Retrieves the most recently thrown exception details from the IS execution context.
+
+**Input:** None.
+
+**Output:** `lastError` (record, type `pub.event:exceptionInfo`) — placed into the pipeline for use by the subsequent MAP.
+
+---
+
+### 3.7.2 Step 4.2 — MAP (Error Handler — Standalone)
+
+**Type:** MAP (STANDALONE)
+
+**Purpose:** Populates the top-level result document with failure information and moves the exception details into the result's `caughtErrors` array.
+
+**Setter operations:**
+
+| Target Field | Value | Notes |
+|---|---|---|
+| `getAndPublishItemMasterByIdResult/code` | `"-1"` | Transient error indicator |
+| `getAndPublishItemMasterByIdResult/description` | `"Unexpected exception caught"` | Generic error message |
+
+**MAPCOPY:**
+
+| Source | Target | Notes |
+|---|---|---|
+| `lastError` (`pub.event:exceptionInfo`) | `getAndPublishItemMasterByIdResult/caughtErrors[0]` (`pub.event:exceptionInfo`) | Embeds full exception info into result |
+
+**MAPDELETE:**
+
+| Field | Reason |
+|---|---|
+| `lastError` | Removed from pipeline after copy — pipeline hygiene |
+
+---
+
+### 3.7.3 Step 4.3 — INVOKE KS.commons:logPipelineinAudit
+
+**Type:** INVOKE (custom service)
+
+**Purpose:** Writes the current pipeline state to the audit log. Called only within the CATCH block, ensuring that all error scenarios produce an audit trail record. No explicit input or output mappings are defined — the service reads whatever is currently in the pipeline.
+
+---
+
+# 4. Data Models
+
+## 4.1 KS.commons:resultType
+
+This is the standard result envelope used as both the top-level output (`getAndPublishItemMasterByIdResult`) and the child-service result indicators (`getItemMasterByTypeResult`, `publishShowItemMasterResult`).
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `code` | String (xs:integer) | String | Numeric result code. `0` = success; `< 0` = transient error; `> 0` = permanent error. Non-nullable. |
+| `description` | String (xs:string) | String | Human-readable description of the result. Optional; nullable. |
+| `businessContext` | String (xs:string) | String | Key-value pairs providing business context for the operation (e.g. `itemMasterId=X,someOtherKey=SomeOtherValue`). Optional; nullable. |
+| `caughtErrors[0]` | Record (`pub.event:exceptionInfo`) | IData | Array element (index 0) populated only on exception — contains full IS exception detail structure. Present only in CATCH path. |
+
+## 4.2 KS.ERP:ItemMaster
+
+Used as the internal pipeline representation of a retrieved Item Master record. Referenced in the pipeline as `ShowItemMaster`.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| *(fields not enumerated in provided source)* | — | — | The complete field set is defined in the `KsErpItemMaster` package. The document is referenced as `rec_ref=KS.ERP:ItemMaster` with `rec_closed=true`, indicating a closed (fixed-schema) record. Wrapper type: IData. |
+
+## 4.3 KS.ERP:ShowItemMaster
+
+The publishable form of the Item Master document, used as input to `KS.ERP:publishShowItemMaster`. Referenced as `ShowItemMasterToPublish` in the pipeline. Mapped from `KS.ERP:ItemMaster` via a direct MAPCOPY.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| *(fields not enumerated in provided source)* | — | — | Defined in the `KsErpItemMasterMessaging` package. Referenced as `rec_ref=KS.ERP:ShowItemMaster` with `rec_closed=true`. Wrapper type: IData. The document is the Broker-publishable representation of the Item Master. |
+
+## 4.4 pub.event:exceptionInfo
+
+Standard IS exception information document, produced by `pub.flow:getLastError`. Stored in `getAndPublishItemMasterByIdResult/caughtErrors[0]`.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| *(standard IS fields)* | — | — | Standard webMethods IS exception document. Includes fields such as `error`, `errorType`, `service`, `packageName`, `pipeline`. Full schema defined by the IS platform. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 KS.ERP:getItemMasterById
+
+**Package:** `KsErpItemMaster`
+**Service Type:** Flow service (internal; inferred from usage).
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `itemMasterId` | String | xs:string |
+| Output | `ShowItemMaster` | Record | `KS.ERP:ItemMaster` |
+| Output | `getItemMasterByTypeResult` | Record | `KS.commons:resultType` |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Accepts `itemMasterId` from the pipeline (passed implicitly — no explicit input mapping in caller).
+- Queries the ERP back-end data source to retrieve the Item Master record identified by `itemMasterId`.
+- Returns the record as `ShowItemMaster` typed as `KS.ERP:ItemMaster`.
+- Returns a `getItemMasterByTypeResult` record (type `KS.commons:resultType`) with `code=0` on success or a non-zero code on failure.
+- The caller (`getAndPublishItemMasterById`) branches on `getItemMasterByTypeResult/code` to determine whether to proceed with publishing.
+- Full internal implementation details are not available in the provided source; the service resides in the `KsErpItemMaster` dependent package.
+
+---
+
+## 5.2 KS.ERP:publishShowItemMaster
+
+**Package:** `KsErpItemMasterMessaging`
+**Service Type:** Flow service (internal; outbound to webMethods Broker).
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ShowItemMasterToPublish` | Record | `KS.ERP:ShowItemMaster` |
+| Output | `publishShowItemMasterResult` | Record | `KS.commons:resultType` |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Accepts the `ShowItemMasterToPublish` document (type `KS.ERP:ShowItemMaster`), which has been populated via MAPCOPY from the retrieved `ShowItemMaster (KS.ERP:ItemMaster)`.
+- Publishes the `ShowItemMaster` document to the webMethods Broker, making it available to all registered document subscribers.
+- Returns `publishShowItemMasterResult` (type `KS.commons:resultType`) with `code=0` on successful publish.
+- Non-zero return codes are handled by the inner BRANCH `$default` case in the caller.
+- Protocol: webMethods Broker (outbound) as specified in the integration register.
+- Full internal implementation details are not available in the provided source.
+
+---
+
+## 5.3 KS.commons:logPipelineinAudit
+
+**Package:** `KsErpCommon`
+**Service Type:** Flow or Java service (internal utility).
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | *(entire pipeline)* | — | Reads pipeline implicitly — no explicit mapped inputs |
+| Output | *(none declared)* | — | — |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Invoked exclusively from the CATCH block of `getAndPublishItemMasterById`.
+- Reads the current pipeline state (including `getAndPublishItemMasterByIdResult`, `itemMasterId`, and any other surviving pipeline variables) and writes it to the IS audit log or a custom audit store.
+- Provides a persistent record of the pipeline state at the point of error for diagnosis and replay support.
+- No explicit input/output mapping is configured in the caller — the service is expected to introspect the pipeline directly.
+- Full internal implementation details are not available in the provided source; the service resides in the `KsErpCommon` dependent package.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:setCustomContextID` | Sets a custom, human-readable correlation/tracing identifier on the current IS execution context. Used here to tag executions with `getAndPubItemId_<itemMasterId>`. |
+| `pub.flow:getLastError` | Retrieves the most recently thrown exception from the IS execution context as a `pub.event:exceptionInfo` document. Invoked at the start of the CATCH block. |
+| `pub.math:divideInts` | Performs integer division. Used here via inline MAPINVOKE with `num1=1`, `num2=0` to intentionally generate a divide-by-zero exception for test/development purposes. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `itemMasterId` | String | **Created** — present at service invocation as inbound input parameter | Service entry (sig_in) |
+| `getAndPublishItemMasterByIdResult` | Record (`KS.commons:resultType`) | **Created** — initialised with `code=1`, `description="Initialized"`, `businessContext=...` | Step 3.1 — Init MAP |
+| `getAndPublishItemMasterByIdResult/businessContext` | String | **Created** — set to `"itemMasterId=<id>,someOtherKey=SomeOtherValue"` | Step 3.1 — Init MAP |
+| `id` | String | **Created** — set to `"getAndPubItemId_<itemMasterId>"` as input to `setCustomContextID` | Step 3.2 — Input MAP |
+| `id` | String | **Deleted** — removed from pipeline after `setCustomContextID` invocation | Step 3.2 — Output MAP (MAPDELETE) |
+| `ShowItemMaster` | Record (`KS.ERP:ItemMaster`) | **Created** — populated by `getItemMasterById` on successful retrieval | Step 3.4 — INVOKE getItemMasterById |
+| `getItemMasterByTypeResult` | Record (`KS.commons:resultType`) | **Created** — populated by `getItemMasterById`; `code=0` on success | Step 3.4 — INVOKE getItemMasterById |
+| `value` | String | **Created** — output of `pub.math:divideInts` (never populated in practice due to exception) | Step 3.5 — MAPINVOKE pub.math:divideInts |
+| `ShowItemMasterToPublish` | Record (`KS.ERP:ShowItemMaster`) | **Created** — mapped from `ShowItemMaster` as input to `publishShowItemMaster` | Step 3.6.1 — Input MAP (MAPCOPY) |
+| `publishShowItemMasterResult` | Record (`KS.commons:resultType`) | **Created** — populated by `publishShowItemMaster`; `code=0` on success | Step 3.6.1 — INVOKE publishShowItemMaster |
+| `getAndPublishItemMasterByIdResult/code` | String | **Modified** — set to `"0"` on full success | Step 3.6.2 — BRANCH case "0" MAP |
+| `getAndPublishItemMasterByIdResult/description` | String | **Modified** — set to success message with `itemMasterId` | Step 3.6.2 — BRANCH case "0" MAP |
+| `getItemMasterByTypeResult/code` | String | **Modified** — set to `"-1"` if publish returns non-zero | Step 3.6.2 — BRANCH $default MAP |
+| `getItemMasterByTypeResult/description` | String | **Modified** — set to `"the publish service returned an error"` | Step 3.6.2 — BRANCH $default MAP |
+| `lastError` | Record (`pub.event:exceptionInfo`) | **Created** — retrieved by `pub.flow:getLastError` in CATCH block | Step 4.1 — INVOKE pub.flow:getLastError |
+| `getAndPublishItemMasterByIdResult/code` | String | **Modified** — set to `"-1"` in CATCH block | Step 4.2 — CATCH MAP |
+| `getAndPublishItemMasterByIdResult/description` | String | **Modified** — set to `"Unexpected exception caught"` in CATCH block | Step 4.2 — CATCH MAP |
+| `getAndPublishItemMasterByIdResult/caughtErrors[0]` | Record (`pub.event:exceptionInfo`) | **Created** — copied from `lastError` | Step 4.2 — CATCH MAP (MAPCOPY) |
+| `lastError` | Record (`pub.event:exceptionInfo`) | **Deleted** — removed after copy into result | Step 4.2 — CATCH MAP (MAPDELETE) |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Successful Publish (Happy Path)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `getItemMasterByTypeResult/code = "0"` AND `publishShowItemMasterResult/code = "0"` |
+| Action | Sets `getAndPublishItemMasterByIdResult.code = 0`, `description = "ItemMaster(itemMasterId=<id>) obtained and published successfully."` |
+| Service Called | None (MAP setter only) |
+| Result / Outcome | Top-level result document reflects success; audited output fields written on service stop. |
+
+## 8.2 Publish Service Failure (Non-Zero Publish Result Code)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `publishShowItemMasterResult/code` ≠ `"0"` (BRANCH `$default` case) |
+| Action | Sets `getItemMasterByTypeResult.code = -1`, `description = "the publish service returned an error"`. **Note:** `getAndPublishItemMasterByIdResult` is NOT updated in this path — potential defect. |
+| Service Called | None (MAP setter only) |
+| Result / Outcome | `getItemMasterByTypeResult` reflects error; top-level result document retains its initialised or prior state. |
+
+## 8.3 Unexpected Runtime Exception (CATCH Handler)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception thrown within the TRY block — in current implementation, always triggered by the intentional `pub.math:divideInts(1, 0)` divide-by-zero in Step 3.5 |
+| Action | 1. `pub.flow:getLastError` retrieves exception detail. 2. Sets `getAndPublishItemMasterByIdResult.code = -1`, `description = "Unexpected exception caught"`. 3. Copies `lastError` into `caughtErrors[0]`. 4. Deletes `lastError` from pipeline. 5. Invokes `KS.commons:logPipelineinAudit`. |
+| Service Called | `pub.flow:getLastError`, `KS.commons:logPipelineinAudit` |
+| Result / Outcome | Exception is fully caught and not re-thrown. Caller receives `getAndPublishItemMasterByIdResult` with `code=-1` and full exception detail in `caughtErrors[0]`. Pipeline state written to audit log. |
+
+## 8.4 Retrieval Failure (Non-Zero getItemMasterByTypeResult Code)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `getItemMasterByTypeResult/code` ≠ `"0"` after `getItemMasterById` invocation (no explicit BRANCH case at this level) |
+| Action | No explicit handling — BRANCH has no `$default` at the outer level. The `getAndPublishItemMasterByIdResult` retains its initialised value (`code=1`). |
+| Service Called | None |
+| Result / Outcome | **Gap identified:** Retrieval failure with a non-zero code does not update the top-level result document. The caller would receive `code=1` ("Initialized"), which does not accurately reflect the failure. This should be addressed. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 webMethods Broker Connection
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Broker Connection | Active, configured webMethods Broker connection on IS | Required for `KS.ERP:publishShowItemMaster` to publish `ShowItemMaster` documents |
+| Broker Territory / Host | Must match target Broker server | Configured in IS Admin → Messaging → webMethods Messaging Settings |
+| Document Type Registration | `KS.ERP:ShowItemMaster` must be registered on the Broker | Required before publish will succeed |
+| Publisher Permissions | IS Broker connection must have publish rights for `KS.ERP:ShowItemMaster` | Configured on Broker |
+
+## 9.2 HTTP REST Endpoint Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Listener | IS HTTP or HTTPS listener must be enabled | Standard IS configuration |
+| URL Path | `http(s)://<host>:<port>/rest/KS.ERP/getAndPublishItemMasterById` (REST convention) | Follows IS REST URL convention for the FQN `KS.ERP:getAndPublishItemMasterById` |
+| Allowed Methods | GET, POST, PUT, DELETE, PATCH (HEAD, OPTIONS, TRACE also configured) | Configured in `node.ndf` `allowedHTTPMethods` |
+| Content-Type (Request) | `application/json` or `application/xml` depending on caller convention | IS will deserialise body parameters |
+| Authentication | As per IS Security configuration — not explicitly defined in source | Configure via IS ACL or external security policy |
+
+**Example expected inbound JSON request body:**
+
+```json
+{
+  "itemMasterId": "ITEM-00042"
+}
+```
+
+**Example successful JSON response:**
+
+```json
+{
+  "getAndPublishItemMasterByIdResult": {
+    "code": "0",
+    "description": "ItemMaster(itemMasterId=ITEM-00042) obtained and published successfully.",
+    "businessContext": "itemMasterId=ITEM-00042,someOtherKey=SomeOtherValue"
+  }
+}
+```
+
+**Example error JSON response:**
+
+```json
+{
+  "getAndPublishItemMasterByIdResult": {
+    "code": "-1",
+    "description": "Unexpected exception caught",
+    "businessContext": "itemMasterId=ITEM-00042,someOtherKey=SomeOtherValue",
+    "caughtErrors": [
+      {
+        "error": "/ by zero",
+        "errorType": "ISRuntimeException",
+        "service": "KS.ERP:getAndPublishItemMasterById"
+      }
+    ]
+  }
+}
+```
+
+## 9.3 Package Dependencies
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `KsErpCommon` | Must be installed and enabled | Provides `KS.commons:resultType` document type and `KS.commons:logPipelineinAudit` service |
+| `KsErpItemMaster` | Must be installed and enabled | Provides `KS.ERP:ItemMaster` document type and `KS.ERP:getItemMasterById` service |
+| `KsErpItemMasterMessaging` | Must be installed and enabled | Contains the top-level service and `KS.ERP:publishShowItemMaster`, `KS.ERP:ShowItemMaster` |
+
+## 9.4 IS Execution Context / Audit Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| IS Audit Store | Must be configured if audit logging is required | `auditoption=1`; stop execution and on-error audit events are enabled |
+| Audit Input Fields | `itemMasterId` | Captured on execution |
+| Audit Output Fields | `resultDescription`, `resultCode`, `businessContext` | Captured on stop/error |
+| Custom Context ID pattern | `getAndPubItemId_<itemMasterId>` | Set via `pub.flow:setCustomContextID` for log correlation |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Expose an HTTP endpoint** accepting at minimum GET and POST methods with a single string input parameter `itemMasterId`.
+2. **Initialise a result structure** at the start of every execution with a sentinel code (e.g. `1` / "Initialized"), a description, and a business context string containing `itemMasterId` and any additional static key-value pairs.
+3. **Set a custom tracing/correlation identifier** on the execution context using the pattern `getAndPubItemId_{itemMasterId}` — use the target platform's equivalent of a correlation ID or MDC (Mapped Diagnostic Context).
+4. **Invoke the item retrieval service** (`getItemMasterById` equivalent) passing `itemMasterId`; capture the retrieved item document and a result code.
+5. **Wrap steps 4–8 in a try/catch** — the target platform's equivalent of a TRY/CATCH block.
+6. **Evaluate the retrieval result code**: if `code == 0`, proceed to publish; otherwise, handle retrieval failure explicitly (note: current implementation lacks explicit retrieval failure handling — add it during migration).
+7. **Transform the retrieved item** from the internal `ItemMaster` schema to the publishable `ShowItemMaster` schema (direct field mapping / copy).
+8. **Invoke the publish service** (`publishShowItemMaster` equivalent) passing the transformed document; capture the publish result code.
+9. **Evaluate the publish result code**: if `code == 0`, set the top-level result to success (`code=0`, descriptive message with `itemMasterId`); otherwise, set to failure (`code=-1`, error description). **Fix during migration:** ensure the top-level result document is always updated in the `$default`/failure case.
+10. **In the catch handler**: retrieve exception details, set the top-level result to `code=-1` / `"Unexpected exception caught"`, embed the exception details into a `caughtErrors` array within the result, and invoke the audit logging service.
+11. **Remove or disable the intentional divide-by-zero exception** (`pub.math:divideInts(1,0)` MAPINVOKE) — this is a test artefact that must not be present in production.
+12. **Invoke the audit logging service** in the catch handler only (or extend to always log, depending on requirements).
+13. **Return the result structure** (`getAndPublishItemMasterByIdResult`) to the caller in all code paths.
+
+## 10.2 Key Business Rules
+
+- `itemMasterId` is **mandatory and non-nullable** — the service should validate its presence before any processing.
+- The `businessContext` string must be formatted as `"itemMasterId=<value>,someOtherKey=SomeOtherValue"` — this is used for audit trail correlation.
+- The custom execution context ID must follow the pattern `getAndPubItemId_{itemMasterId}`.
+- Result codes follow the convention: `0` = success; negative values (`< 0`) = transient/recoverable errors; positive values (`> 0`) = permanent errors.
+- Publication to the Broker must only occur if and only if the Item Master retrieval returns `code = 0`.
+- The `ShowItemMaster` publishable document is a **direct structural copy** of the retrieved `ItemMaster` document — no field transformations are applied beyond the type mapping.
+- The top-level result document (`getAndPublishItemMasterByIdResult`) must be populated in **all execution paths** — success, business-level failure, and exception.
+- Exception details must be **captured and returned** to the caller inside `caughtErrors[0]` rather than re-thrown, ensuring the caller always receives a structured response.
+- The `logPipelineinAudit` service is invoked **only on exception** in the current implementation — if always-on audit logging is required, this should be extended.
+- The service is declared **stateless** — no session or pipeline state is persisted across invocations.
+- **Defect to fix on migration:** The `$default` branch of the inner publish-result BRANCH updates `getItemMasterByTypeResult` rather than `getAndPublishItemMasterByIdResult`. The top-level output must be updated to reflect publish failure.
+- **Defect to fix on migration:** The outer BRANCH on `getItemMasterByTypeResult/code` has no `$default` case — retrieval failure with a non-zero code leaves the top-level result at its initialised state (`code=1`).
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `KS.ERP:getAndPublishItemMasterById` | `KsErpItemMasterMessaging` | Top-level flow service (this service) |
+| `KS.ERP:publishShowItemMaster` | `KsErpItemMasterMessaging` | Child flow service; Broker publisher |
+| `KS.ERP:getItemMasterById` | `KsErpItemMaster` | Child flow service; ERP data retrieval |
+| `KS.commons:logPipelineinAudit` | `KsErpCommon` | Utility service; audit logging |
+| `KS.commons:resultType` | `KsErpCommon` | Shared document type; result envelope |
+| `KS.ERP:ItemMaster` | `KsErpItemMaster` | Document type; internal item master representation |
+| `KS.ERP:ShowItemMaster` | `KsErpItemMasterMessaging` | Document type; Broker-publishable item master |
+| `pub.flow:setCustomContextID` | IS Built-in (`WmPublic`) | Built-in; execution context tagging |
+| `pub.flow:getLastError` | IS Built-in (`WmPublic`) | Built-in; exception retrieval |
+| `pub.math:divideInts` | IS Built-in (`WmPublic`) | Built-in; used for test exception only — remove in production |
+| `pub.event:exceptionInfo` | IS Built-in (`WmPublic`) | Document type; IS standard exception structure |
+
+---
+
+# 11. Sequence Diagram
+
+The diagram below shows the complete message flow for a nominal execution (TRY path with successful retrieval and publish) and the exception path (CATCH). The intentional divide-by-zero in Step 3.5 means the TRY path beyond that point is currently unreachable in practice — this is represented with a note.
+
+```
+ External Caller          getAndPublishItemMasterById     getItemMasterById    publishShowItemMaster    Broker     logPipelineinAudit
+        |                           |                             |                      |                |                |
+        |--- HTTP Request --------> |                             |                      |                |                |
+        |    (itemMasterId)         |                             |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- [Init MAP]                |                      |                |                |
+        |                          |   code=1, desc="Initialized"|                      |                |                |
+        |                          |   businessContext=...       |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- setCustomContextID -----> IS Runtime             |                |                |
+        |                          |   id="getAndPubItemId_<id>" |                      |                |                |
+        |                          |<-- (id deleted from pipe) --                       |                |                |
+        |                          |                             |                      |                |                |
+        |                    [TRY BLOCK OPENS]                   |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- getItemMasterById ------> |                      |                |                |
+        |                          |   (itemMasterId)            |                      |                |                |
+        |                          |<-- ShowItemMaster  -------- |                      |                |                |
+        |                          |    getItemMasterByTypeResult|                      |                |                |
+        |                          |    code=0                   |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- [Simulate Exception MAP]  |                      |                |                |
+        |                          |   divideInts(1,0)           |                      |                |                |
+        |                          |   *** EXCEPTION THROWN ***  |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                    [CATCH BLOCK ENTERS]                |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- getLastError -----------> IS Runtime             |                |                |
+        |                          |<-- lastError (exceptionInfo)                       |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- [CATCH MAP]               |                      |                |                |
+        |                          |   code=-1                   |                      |                |                |
+        |                          |   desc="Unexpected exc."    |                      |                |                |
+        |                          |   caughtErrors[0]=lastError |                      |                |                |
+        |                          |   delete lastError          |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- logPipelineinAudit ----------------------------------------> |                |
+        |                          |<-- (audit written) ------------------------------------------------             |
+        |                          |                             |                      |                |                |
+        |<-- HTTP Response ------  |                             |                      |                |                |
+        |   getAndPublishItemMaster|ByIdResult                   |                      |                |                |
+        |   code=-1, desc=...      |                             |                      |                |                |
+        |                          |                             |                      |                |                |
+
+  - - - - - - NOMINAL PATH (currently unreachable due to test exception) - - - - - - -
+
+        |                          |-- [BRANCH code="0"]         |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- publishShowItemMaster --------------------------------> |           |                |
+        |                          |   (ShowItemMasterToPublish) |                      |      |           |                |
+        |                          |                             |                      | --> Broker       |                |
+        |                          |<-- publishShowItemMasterResult ------------------- |      |           |                |
+        |                          |   code=0                    |                      |                |                |
+        |                          |                             |                      |                |                |
+        |                          |-- [BRANCH pub code="0"]     |                      |                |                |
+        |                          |   code=0                    |                      |                |                |
+        |                          |   desc="...successfully."   |                      |                |                |
+        |                          |                             |                      |                |                |
+        |<-- HTTP Response ------  |                             |                      |                |                |
+        |   code=0, desc=success   |                             |                      |                |                |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The complete nested structure of the `getAndPublishItemMasterById` flow is shown below as an indented ASCII tree. EXIT conditions, FORM types, and SWITCH targets are annotated inline.
+
+```
+FLOW [VERSION=3.0, CLEANUP=true]
+│
+├── MAP (STANDALONE) [Init]
+│   ├── MAPSET → getAndPublishItemMasterByIdResult/code = "1"
+│   ├── MAPSET → getAndPublishItemMasterByIdResult/description = "Initialized"
+│   └── MAPSET → getAndPublishItemMasterByIdResult/businessContext = "itemMasterId=%itemMasterId%,..."
+│
+├── INVOKE pub.flow:setCustomContextID
+│   ├── MAP INPUT
+│   │   └── MAPSET → /id = "getAndPubItemId_%itemMasterId%"
+│   └── MAP OUTPUT
+│       └── MAPDELETE → /id
+│
+├── SEQUENCE [FORM=TRY, EXIT-ON=FAILURE]
+│   │
+│   ├── INVOKE KS.ERP:getItemMasterById
+│   │   └── MAP INPUT (empty — uses pipeline as-is)
+│   │
+│   ├── MAP (STANDALONE) ["Simulate exception"]
+│   │   └── MAPINVOKE pub.math:divideInts [invoke-order=0]
+│   │       ├── MAP INVOKEINPUT
+│   │       │   ├── MAPSET → /num1 = "1"
+│   │       │   └── MAPSET → /num2 = "0"   ← intentional divide-by-zero
+│   │       └── MAP INVOKEOUTPUT
+│   │           └── MAPCOPY /value → /value
+│   │
+│   └── BRANCH [SWITCH=/getItemMasterByTypeResult/code]
+│       │
+│       └── SEQUENCE NAME="0" [EXIT-ON=FAILURE]  ← case: code = "0"
+│           │
+│           ├── INVOKE KS.ERP:publishShowItemMaster
+│           │   ├── MAP INPUT
+│           │   │   └── MAPCOPY ShowItemMaster(KS.ERP:ItemMaster)
+│           │   │                → ShowItemMasterToPublish(KS.ERP:ShowItemMaster)
+│           │   └── MAP OUTPUT (empty)
+│           │
+│           └── BRANCH [SWITCH=/publishShowItemMasterResult/code]
+│               │
+│               ├── MAP NAME="0" (STANDALONE)    ← case: code = "0" (publish success)
+│               │   ├── MAPSET → getAndPublishItemMasterByIdResult/code = "0"
+│               │   └── MAPSET → getAndPublishItemMasterByIdResult/description
+│               │               = "ItemMaster(itemMasterId=%itemMasterId%) obtained and published successfully."
+│               │
+│               └── MAP NAME="$default" (STANDALONE)  ← default: publish non-zero
+│                   ├── MAPSET → getItemMasterByTypeResult/code = "-1"
+│                   └── MAPSET → getItemMasterByTypeResult/description
+│                               = "the publish service returned an error"
+│
+└── SEQUENCE [FORM=CATCH, EXIT-ON=FAILURE]
+    │
+    ├── INVOKE pub.flow:getLastError
+    │
+    ├── MAP (STANDALONE) [Error handler]
+    │   ├── MAPSET → getAndPublishItemMasterByIdResult/code = "-1"
+    │   ├── MAPSET → getAndPublishItemMasterByIdResult/description = "Unexpected exception caught"
+    │   ├── MAPCOPY lastError(pub.event:exceptionInfo)
+    │   │           → getAndPublishItemMasterByIdResult/caughtErrors[0](pub.event:exceptionInfo)
+    │   └── MAPDELETE → /lastError
+    │
+    └── INVOKE KS.commons:logPipelineinAudit
+```
+
+---
+
+*— End of Design Document —*

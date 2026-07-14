@@ -1,0 +1,1059 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `Demo_PurchaseOrder.services:processPurchaseOrder`
+**Type:** webMethods Integration Server — Publish-Subscribe
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00002 |
+| Source Package | Demo_PurchaseOrder |
+| Source Service | processPurchaseOrder |
+| Source System | EBMS |
+| FQN (Top-Level Service) | Demo_PurchaseOrder.services:processPurchaseOrder |
+| Protocol(s) | HTTP REST (inbound: DELETE / GET / PATCH / POST / PUT); webMethods Broker (outbound); FTP (outbound to FTP Server); File System (outbound to FTP Server) |
+| Integration Pattern | Publish-Subscribe |
+| Pattern Description | Publisher `processPurchaseOrder` retrieves and publishes the `Demo_PurchaseOrder.documents:purchaseOrder_In` canonical document to the Broker. Trigger `subPOOrder` subscribes to `Demo_PurchaseOrder.documents:purchaseOrder_In` and routes to `processEmployeeDetails` for processing. |
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT |
+| Internal Call Chain | processPurchaseOrder → mapPurchaseOrder → [Broker → Demo_PurchaseOrder.documents:purchaseOrder_In] → processEmployeeDetails → mapEmployeeTypeToJSONString → mapEmployeeDetailsToType |
+| End-to-End Flow Description | PUBLISHER: `processPurchaseOrder` receives data from EBMS, transforms to `purchaseOrder_In` canonical format, publishes asynchronously to the webMethods Broker. BROKER ROUTING: Trigger `subPOOrder` subscribes to `purchaseOrder_In` and routes to subscriber. SUBSCRIBER: `processEmployeeDetails` receives message, reads a local file, parses JSON employee data, classifies by type, converts to JSON string, and transfers file to FTP server via `putFTPFiles`. TARGET SYSTEM: FTP Server |
+| Target / End Service | Demo_Emp.service:processEmployeeDetails |
+| Target System | FTP Server |
+| Target Endpoint | FTP Server |
+| Dependent Package(s) | Demo_Emp, Demo_PurchaseOrder |
+| Audit Level | off (both services) |
+| Retry Max | 0 (both services) |
+| Circuit Breaker | Disabled (both services) |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration implements a Publish-Subscribe pattern connecting the EBMS source system through webMethods Integration Server to an FTP Server target. The entry point, `processPurchaseOrder`, acts as the publisher: it receives purchase order data from EBMS via an HTTP REST endpoint, initialises and populates a canonical purchase order document (`purchaseOrder_In`), performs string manipulation and comparison operations, invokes the internal mapping service `mapPurchaseOrder`, and then asynchronously publishes the canonical document to the webMethods Broker over a JMS topic named `EmpOrder` using the `DEFAULT_IS_JMS_CONNECTION` alias.
+
+On the subscriber side, the JMS trigger `subPOOrder` (residing in the `Demo_PurchaseOrder` package) listens on the `EmpOrder` topic and routes received messages to `Demo_Emp.service:processEmployeeDetails`. That service reads employee records from a local JSON file (`.\source.json`), parses the JSON into a typed document list (`Demo_Emp.doc:employee[]`), classifies employees by employment type (full-time vs. part-time) via `mapEmployeeDetailsToType`, computes counts for each type, serialises the result back to a JSON string via `mapEmployeeTypeToJSONString`, and finally delivers the file to an FTP server via the `Demo_CommonUtils.ftp:putFTPFiles` utility service, writing the output as `employeeTypeData.json` into the FTP root directory.
+
+The integration therefore bridges two distinct functional domains: purchase order receipt from EBMS and employee data processing/export to an FTP system, connected asynchronously through the Broker.
+
+## 1.2 Service Description from Source
+
+**processPurchaseOrder (node.ndf `node_comment`):**
+
+> This Service receive data from EBMS and send to SAP
+
+**processEmployeeDetails (node.ndf `node_comment`):**
+
+> This is a demo employee details service to get the employee file from a location and split based on the employement type and write the output into FTP location.
+
+## 1.3 High-Level Flow Summary
+
+**Publisher — `Demo_PurchaseOrder.services:processPurchaseOrder`**
+
+1. **Initialise `po_in` document** — A MAP step creates an empty `po_in` record typed as `Demo_PurchaseOrder.documents:purchaseOrder_In` and statically sets all four fields (`deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, `notes`) to empty strings.
+2. **Base64 decode `paymentTerms`** — Invokes `pub.string:base64Decode`, mapping `po_in/paymentTerms` → `string`; the decoded byte-array `value` is retained in the pipeline.
+3. **Convert bytes to string** — Invokes `pub.string:bytesToString`, mapping decoded `value` → `bytes`; the resulting `string` replaces the raw bytes; intermediate variables (`bytes`, `value`) are deleted.
+4. **Compare `deliveryAddress` with `notes`** — Invokes `pub.string:compareStrings` with `po_in/deliveryAddress` as `inString1` and `po_in/notes` as `inString2`; the boolean-string result `isEqual` is retained; input strings and intermediate `string` are deleted.
+5. **Invoke `mapPurchaseOrder`** — Calls `Demo_PurchaseOrder.utils:mapPurchaseOrder` (internal custom mapping service) with no explicit input/output maps in the flow node (uses pipeline pass-through).
+6. **Branch on `isEqual`**
+   - **True branch** — Invokes `pub.math:addInts` with hardcoded `num1=12`, `num2=21`; result stored as `value` (String); `num1` and `num2` are deleted.
+   - **`$default` branch** — Invokes `pub.math:max` then `pub.math:min` (no explicit input/output mapping present in the flow XML).
+7. **Publish to JMS Broker** — Invokes `pub.jms:send` with:
+   - `connectionAliasName` = `DEFAULT_IS_JMS_CONNECTION`
+   - `destinationName` = `EmpOrder`
+   - `destinationType` = `TOPIC`
+   - `JMSMessage/body/string` = `Hello`
+8. **Catch block** — On failure of the Try block, `pub.flow:getLastError` is called and an EXIT FAILURE is raised with `%lastError/error%` as the failure message.
+
+**Broker Routing — Trigger `Demo_PurchaseOrder.triggers:subPOOrder`**
+
+9. **JMS Trigger activates** — `subPOOrder` listens on topic `EmpOrder` via `DEFAULT_IS_JMS_CONNECTION`; on receipt of a message it routes to `Demo_Emp.service:processEmployeeDetails` per routing rule `Rule1`.
+
+**Subscriber — `Demo_Emp.service:processEmployeeDetails`**
+
+10. **Empty standalone MAP** — Pipeline initialisation (no mappings defined).
+11. **Read employee file** — Invokes `pub.file:getFile` with `filename=.\source.json`, `loadAs=string`; output `body` record (containing `string`) is retained; `filename` and `loadAs` are cleaned up.
+12. **Parse JSON to document** — Invokes `pub.json:jsonStringToDocument` mapping `body/string` → `jsonString`; the result `document/employeeDetails[]` (typed as `Demo_Emp.doc:employee[]`) is promoted to the pipeline as `employeeDetails[]`; intermediate variables (`body`, `document`, `jsonString`) are deleted.
+13. **Branch: does `employeeDetails` exist?**
+    - **Yes (`/./)` branch** — Continues processing.
+    - **No (default) branch** — Invokes `pub.flow:debugLog` with message `"Input employee details are missing, process ends."`; then EXIT SUCCESS to terminate gracefully.
+14. **Classify employees by type** — Invokes `Demo_Emp.map:mapEmployeeDetailsToType` passing `employeeDetails[]`; receives back `employeeByType` (typed as `Demo_Emp.doc:employeeByType`).
+15. **Branch: does `employeeByType/fullTime` exist?**
+    - **Yes (`/./)` branch** — Invokes `pub.list:sizeOfList` on `employeeByType/fullTime[]`; result stored as `totalFullTimeEmpCount`; intermediate `fromList` and `size` are deleted.
+    - **No (default) branch** — Empty sequence; does nothing.
+16. **Branch: does `employeeByType/partTime` exist?**
+    - **Yes (`/./)` branch** — Invokes `pub.list:sizeOfList` on `employeeByType/partTime[]`; result stored as `totalPartTimeEmpCount`; intermediate variables cleaned up.
+    - **No (default) branch** — Empty sequence; does nothing.
+17. **Log employee counts** — Invokes `pub.flow:debugLog` with interpolated message: `"Total FullTime Employees are '%totalFullTimeEmpCount%'\n\nTotal PartTime Employees are '%totalPartTimeEmpCount%'"`.
+18. **Serialise `employeeByType` to JSON string** — Invokes `Demo_Emp.map:mapEmployeeTypeToJSONString` passing `employeeByType`; receives back `employeeTypeJSONString`.
+19. **Transfer file to FTP** — Invokes `Demo_CommonUtils.ftp:putFTPFiles` with:
+    - `ftpParams/host` = `` (empty — must be configured)
+    - `ftpParams/port` = `` (empty — must be configured)
+    - `ftpParams/username` = `` (empty — must be configured)
+    - `ftpParams/password` = `` (empty — must be configured)
+    - `fileDetails/data` = `employeeTypeJSONString`
+    - `fileDetails/filename` = `employeeTypeData.json`
+    - `fileDetails/remoteDir` = `.`
+20. **Branch on FTP result `outputResults/status`**
+    - **`/200/` branch** — Success; empty sequence.
+    - **`$default` branch** — Invokes `pub.flow:debugLog` with interpolated message: `"FTP Error: %outputResults/status% - %outputResults/statusMessage%"`.
+21. **Pipeline cleanup MAP** — Standalone MAP deletes: `ftpParams`, `fileDetails`, `employeeDetails[]`, `employeeByType`, `employeeTypeJSONString`; `totalPartTimeEmpCount` and `totalFullTimeEmpCount` remain (they are part of the service output signature).
+22. **Catch block** — On failure, `pub.flow:getLastError` is called (no re-raise or EXIT defined in the catch).
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters — `processPurchaseOrder`
+
+| Parameter | Type | Description |
+|---|---|---|
+| `po_in` | Document (recref: `Demo_PurchaseOrder.documents:purchaseOrder_In`) | Inbound purchase order canonical document containing delivery address, payment terms, requested delivery date, and notes |
+
+## 2.2 Output Parameters — `processPurchaseOrder`
+
+| Parameter | Type | Description |
+|---|---|---|
+| `po_out` | Document (recref: `Demo_PurchaseOrder.documents:purchaseOrder_Out`) | Outbound purchase order response document containing response sub-record with status, PO number, acknowledgement ID, processed date, and message |
+
+---
+
+### `processEmployeeDetails` Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(none defined in sig_in)* | — | Service accepts no formally declared input parameters; relies on pipeline context provided by the Broker trigger |
+
+### `processEmployeeDetails` Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `outputResults` | Document (IData) | Contains `status` (String) and `statusMessage` (String) reflecting FTP operation outcome |
+| `totalPartTimeEmpCount` | String | Count of part-time employees found in the source file |
+| `totalFullTimeEmpCount` | String | Count of full-time employees found in the source file |
+
+## 2.3 Service Configuration
+
+### `processPurchaseOrder`
+
+| Property | Value |
+|---|---|
+| Service Type | Flow |
+| Service Sub-type | Default |
+| Stateless | yes |
+| Audit Level | off |
+| Audit on Error | true |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker Enabled | false |
+| Circuit Breaker Failure Threshold | 5 |
+| Circuit Breaker Timeout Period | 60 s |
+| Circuit Breaker Reset Period | 300 s |
+| Max Concurrent Requests | 20 (limit disabled) |
+| HTTP Methods Allowed | TRACE, HEAD, DELETE, POST, GET, OPTIONS, PUT, PATCH |
+| Caching | no |
+| Pipeline Cleanup (CLEANUP) | true |
+| Input Validation | none |
+| Output Validation | none |
+| Pipeline Option | 1 |
+| Is Public | false |
+
+### `processEmployeeDetails`
+
+| Property | Value |
+|---|---|
+| Service Type | Flow |
+| Service Sub-type | Default |
+| Stateless | yes |
+| Audit Level | off |
+| Audit on Error | true |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker Enabled | false |
+| Circuit Breaker Failure Threshold | 5 |
+| Circuit Breaker Timeout Period | 60 s |
+| Circuit Breaker Reset Period | 300 s |
+| Max Concurrent Requests | 20 (limit disabled) |
+| HTTP Methods Allowed | TRACE, HEAD, DELETE, POST, GET, OPTIONS, PUT, PATCH |
+| Caching | no |
+| Pipeline Cleanup (CLEANUP) | true |
+| Input Validation | none |
+| Output Validation | none |
+| Pipeline Option | 1 |
+| Is Public | false |
+
+---
+
+# 3. Detailed Flow Logic
+
+## `processPurchaseOrder` — Structural Overview
+
+The service is structured as an outer **SEQUENCE (EXIT-ON="SUCCESS")** wrapping two inner blocks: a **Try SEQUENCE (EXIT-ON="FAILURE")** containing all primary business logic, and a **Catch SEQUENCE (EXIT-ON="DONE")** for error handling. The Try block progresses sequentially through MAP initialisation, three built-in invocations, a custom mapping service, a conditional BRANCH, and a final JMS publish step. If any step within the Try block raises a failure, the Catch block intercepts, retrieves the last error, and propagates a FAILURE EXIT with the error message. The outer sequence exits on SUCCESS once all Try-block steps complete without error.
+
+---
+
+### 3.1 Step 1 — Initialise `po_in` Document (Standalone MAP)
+
+**Comment:** `initialize the document`
+
+- A standalone MAP step creates a new pipeline variable `po_in` typed as a document reference (`recref`) to `Demo_PurchaseOrder.documents:purchaseOrder_In`.
+- A MAPSET setter statically assigns all four fields of `po_in` to empty strings:
+
+| Field | Set Value |
+|---|---|
+| `po_in/deliveryAddress` | `""` (empty string) |
+| `po_in/paymentTerms` | `""` (empty string) |
+| `po_in/requestedDeliveryDate` | `""` (empty string) |
+| `po_in/notes` | `""` (empty string) |
+
+- **Note:** The service input signature declares `po_in` as an input parameter. This MAP step will overwrite any inbound `po_in` values with the static empty values via OVERWRITE=true.
+
+---
+
+### 3.2 Step 2 — Base64 Decode `paymentTerms` (`pub.string:base64Decode`)
+
+**Validation:** IN=$none, OUT=$none
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `po_in/paymentTerms` (String) | `string` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable |
+|---|---|
+| `value` (Object/byte[]) | `value` |
+
+- The `paymentTerms` field (assumed to contain a Base64-encoded string) is decoded.
+- The resulting byte array is placed in pipeline variable `value`.
+- The `po_in` document reference and `string` remain in the pipeline.
+
+---
+
+### 3.3 Step 3 — Convert Bytes to String (`pub.string:bytesToString`)
+
+**Validation:** IN=$none, OUT=$none
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `value` (Object/byte[]) | `bytes` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable | Post-step Action |
+|---|---|---|
+| `string` (String) | `string` | Retained |
+| `bytes` | — | Deleted via MAPDELETE |
+| `value` | — | Deleted via MAPDELETE |
+
+- Converts the decoded byte array into a UTF-8 (default encoding) string.
+- Cleans up the raw `bytes` and `value` objects from the pipeline.
+- The resulting `string` variable now holds the plain-text decoded `paymentTerms` value.
+
+---
+
+### 3.4 Step 4 — Compare `deliveryAddress` with `notes` (`pub.string:compareStrings`)
+
+**Validation:** IN=$none, OUT=$none
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `po_in/deliveryAddress` | `inString1` |
+| `po_in/notes` | `inString2` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable | Post-step Action |
+|---|---|---|
+| `isEqual` (String) | `isEqual` | Retained (used as BRANCH switch) |
+| `inString1` | — | Deleted via MAPDELETE |
+| `inString2` | — | Deleted via MAPDELETE |
+| `string` | — | Deleted via MAPDELETE |
+
+- Performs a string equality check between the purchase order's `deliveryAddress` and `notes` fields.
+- The result `isEqual` drives the subsequent BRANCH step.
+
+---
+
+### 3.5 Step 5 — Map Purchase Order (`Demo_PurchaseOrder.utils:mapPurchaseOrder`)
+
+**Validation:** IN=$none, OUT=$none
+
+- Invokes the custom internal mapping service `mapPurchaseOrder` from the `Demo_PurchaseOrder` package.
+- No explicit INPUT or OUTPUT mapping nodes are present in the flow XML for this invocation — the entire current pipeline is passed through as-is (pipeline pass-through behaviour).
+- The service is expected to perform internal transformation of the `po_in` document and/or populate additional pipeline variables.
+
+---
+
+### 3.6 Step 6 — Branch on `isEqual`
+
+**SWITCH variable:** `/isEqual`
+
+#### Branch — `True` (SEQUENCE EXIT-ON="FAILURE")
+
+##### 3.6.1 Invoke `pub.math:addInts`
+
+**Input MAP (static setters):**
+
+| Field | Set Value |
+|---|---|
+| `num1` | `12` (hardcoded) |
+| `num2` | `21` (hardcoded) |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable | Post-step Action |
+|---|---|---|
+| `value` (String) | `value` | Retained |
+| `num1` | — | Deleted via MAPDELETE |
+| `num2` | — | Deleted via MAPDELETE |
+
+- Adds 12 + 21; result `33` stored as `value` (String).
+- This appears to be demonstrative/placeholder logic.
+
+#### Branch — `$default` (SEQUENCE EXIT-ON="FAILURE")
+
+##### 3.6.2 Invoke `pub.math:max`
+- No input or output mapping nodes present; uses pipeline pass-through.
+
+##### 3.6.3 Invoke `pub.math:min`
+- No input or output mapping nodes present; uses pipeline pass-through.
+
+---
+
+### 3.7 Step 7 — Publish to JMS Broker (`pub.jms:send`)
+
+**Validation:** IN=$none, OUT=$none
+
+**Input MAP (all static setters):**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `connectionAliasName` | `DEFAULT_IS_JMS_CONNECTION` | Must be configured on the IS server |
+| `destinationName` | `EmpOrder` | JMS Topic name |
+| `destinationType` | `TOPIC` | Publishes to a topic (not a queue) |
+| `JMSMessage/body/string` | `Hello` | Hardcoded message body — placeholder |
+| `useCSQ` | *(not set)* | Not mapped; uses server default |
+
+- Sends a JMS TextMessage with body `"Hello"` to the `EmpOrder` topic.
+- **Note:** The actual purchase order payload (`po_in`) is not mapped into the JMS message body in the flow XML; only the hardcoded string `"Hello"` is sent. This is likely placeholder/demo logic.
+
+---
+
+### 3.8 Step 8 — Catch Block (SEQUENCE EXIT-ON="DONE")
+
+| Step | Service | Action |
+|---|---|---|
+| Get error | `pub.flow:getLastError` | Retrieves last error details into pipeline (e.g. `lastError/error`) |
+| Raise failure | `EXIT FROM="$flow" SIGNAL="FAILURE"` | Propagates failure with message `%lastError/error%` |
+
+---
+
+## `processEmployeeDetails` — Structural Overview
+
+The service is structured identically: outer **SEQUENCE (EXIT-ON="SUCCESS")** containing a **Try SEQUENCE (EXIT-ON="FAILURE")** and a **Catch SEQUENCE (EXIT-ON="DONE")**. The Try block progresses through file reading, JSON parsing, conditional employee-type processing, count logging, JSON serialisation, FTP delivery, and a final pipeline cleanup MAP. On error, the Catch block calls `pub.flow:getLastError` (no EXIT is raised — the error is silently absorbed after logging).
+
+---
+
+### 3.9 Step 9 — Empty Initialisation MAP (Standalone MAP)
+
+- Standalone MAP with no source fields and no target fields defined.
+- Functions as a pipeline-ready placeholder; no variables are created or modified.
+
+---
+
+### 3.10 Step 10 — Read Employee File (`pub.file:getFile`)
+
+**Comment:** `get employee details`
+
+**Input MAP (static setters):**
+
+| Attribute | Value |
+|---|---|
+| `filename` | `.\\source.json` |
+| `loadAs` | `string` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable | Post-step Action |
+|---|---|---|
+| `body` (Document) | `body` | Retained (contains `string` field with file contents) |
+| `filename` | — | Deleted via MAPDELETE |
+| `loadAs` | — | Deleted via MAPDELETE |
+
+- Reads the file at the relative path `.\source.json` from the IS working directory.
+- File content is loaded as a UTF-8 string and placed in `body/string`.
+
+---
+
+### 3.11 Step 11 — Parse JSON to Document (`pub.json:jsonStringToDocument`)
+
+**Comment:** `employee details string to doc`
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `body/string` | `jsonString` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable | Post-step Action |
+|---|---|---|
+| `document/employeeDetails[]` (recref: `Demo_Emp.doc:employee[]`) | `employeeDetails[]` | Retained |
+| `body` | — | Deleted via MAPDELETE |
+| `document` | — | Deleted via MAPDELETE |
+| `jsonString` | — | Deleted via MAPDELETE |
+
+- Parses the JSON string from the file into a typed document list of `Demo_Emp.doc:employee` records.
+- The `employeeDetails[]` array is promoted to the top-level pipeline.
+
+---
+
+### 3.12 Step 12 — Branch: Employee Details Exist?
+
+**SWITCH variable:** `/employeeDetails`
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `/./ ` | Array is non-null/non-empty | Continue processing (empty sequence body — falls through) |
+| *(default)* | Array is null or empty | Log warning message and EXIT SUCCESS |
+
+#### Default Branch — Log and Exit
+
+- **`pub.flow:debugLog`** — Static message: `"Input employee details are missing, process ends."` (logged using pipeline variable interpolation via VARIABLES=true).
+- **EXIT FROM="$flow" SIGNAL="SUCCESS"** — Terminates the service cleanly with no output populated.
+
+---
+
+### 3.13 Step 13 — Classify Employees by Type (`Demo_Emp.map:mapEmployeeDetailsToType`)
+
+**Comment:** `split employee details based on employment type`
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `employeeDetails[]` (recref: `Demo_Emp.doc:employee[]`) | `employeeDetails[]` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable |
+|---|---|
+| `employeeByType` (recref: `Demo_Emp.doc:employeeByType`) | `employeeByType` |
+
+- Splits the flat `employeeDetails[]` list into `employeeByType/fullTime[]` and `employeeByType/partTime[]` based on the boolean `fullTime` field within each `employee` record.
+
+---
+
+### 3.14 Step 14 — Branch: Full-Time Employees Exist?
+
+**SWITCH variable:** `/employeeByType/fullTime`
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `/./ ` | `fullTime[]` array is non-null | Count full-time employees |
+| *(default)* | Array is null/empty | Do nothing |
+
+#### Yes Branch — Count Full-Time (`pub.list:sizeOfList`)
+
+**Comment:** `total fullTime emp count`
+
+| Source | Mapped To |
+|---|---|
+| `employeeByType/fullTime[]` | `fromList[]` |
+
+| Output | Mapped To | Post-step |
+|---|---|---|
+| `size` | `totalFullTimeEmpCount` | Retained |
+| `fromList` | — | Deleted |
+| `size` | — | Deleted (after copy) |
+
+---
+
+### 3.15 Step 15 — Branch: Part-Time Employees Exist?
+
+**SWITCH variable:** `/employeeByType/partTime`
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `/./ ` | `partTime[]` array is non-null | Count part-time employees |
+| *(default)* | Array is null/empty | Do nothing |
+
+#### Yes Branch — Count Part-Time (`pub.list:sizeOfList`)
+
+**Comment:** `total partlTime emp count`
+
+| Source | Mapped To |
+|---|---|
+| `employeeByType/partTime[]` | `fromList[]` |
+
+| Output | Mapped To | Post-step |
+|---|---|---|
+| `size` | `totalPartTimeEmpCount` | Retained |
+| `fromList` | — | Deleted |
+| `size` | — | Deleted (after copy) |
+
+---
+
+### 3.16 Step 16 — Log Employee Counts (`pub.flow:debugLog`)
+
+**Comment:** `log total count`
+
+- **Input (static with variable interpolation, VARIABLES=true):**
+
+```
+Total FullTime Employees are '%totalFullTimeEmpCount%'
+
+Total PartTime Employees are '%totalPartTimeEmpCount%'
+```
+
+- Writes both counts to the IS server debug log at the default log level.
+
+---
+
+### 3.17 Step 17 — Serialise Employee Type to JSON String (`Demo_Emp.map:mapEmployeeTypeToJSONString`)
+
+**Comment:** `employee type doc to string`
+
+**Input MAP:**
+
+| Source Pipeline Variable | Mapped To Service Input |
+|---|---|
+| `employeeByType` (recref: `Demo_Emp.doc:employeeByType`) | `employeeByType` |
+
+**Output MAP:**
+
+| Service Output | Mapped To Pipeline Variable |
+|---|---|
+| `employeeTypeJSONString` (String) | `employeeTypeJSONString` |
+
+- Converts the structured `employeeByType` document into a JSON-formatted string ready for FTP delivery.
+
+---
+
+### 3.18 Step 18 — Transfer File to FTP (`Demo_CommonUtils.ftp:putFTPFiles`)
+
+**Comment:** `FTP file to app system`
+
+**Input MAP (static setters and pipeline copy):**
+
+| Parameter | Value / Source | Notes |
+|---|---|---|
+| `ftpParams/host` | `""` (empty) | Must be externally configured |
+| `ftpParams/port` | `""` (empty) | Must be externally configured |
+| `ftpParams/username` | `""` (empty) | Must be externally configured |
+| `ftpParams/password` | `""` (empty) | Must be externally configured |
+| `fileDetails/data` | `employeeTypeJSONString` (pipeline copy) | JSON content to upload |
+| `fileDetails/filename` | `employeeTypeData.json` (static) | Target file name on FTP |
+| `fileDetails/remoteDir` | `.` (static) | FTP root/current directory |
+
+---
+
+### 3.19 Step 19 — Branch on FTP Result Status
+
+**SWITCH variable:** `/outputResults/status`
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `/200/` | HTTP-style 200 status | Success; empty sequence — no action |
+| `$default` | Any non-200 status | Log FTP error |
+
+#### Default Branch — Log FTP Error (`pub.flow:debugLog`)
+
+**Comment:** `log ftp error`
+
+- **Input (static with variable interpolation, VARIABLES=true):**
+
+```
+FTP Error: %outputResults/status% - %outputResults/statusMessage%
+```
+
+---
+
+### 3.20 Step 20 — Pipeline Cleanup (Standalone MAP)
+
+**Comment:** `drop`
+
+- Deletes the following variables from the pipeline to prevent leakage:
+
+| Deleted Variable | Type |
+|---|---|
+| `ftpParams` | Document |
+| `fileDetails` | Document |
+| `employeeDetails[]` | Document Array (recref: `Demo_Emp.doc:employee[]`) |
+| `employeeByType` | Document (recref: `Demo_Emp.doc:employeeByType`) |
+| `employeeTypeJSONString` | String |
+
+- Variables **retained** in the pipeline as output: `outputResults`, `totalPartTimeEmpCount`, `totalFullTimeEmpCount`.
+
+---
+
+### 3.21 Step 21 — Catch Block (SEQUENCE EXIT-ON="DONE")
+
+**Comment:** `catch`
+
+| Step | Service | Action |
+|---|---|---|
+| Get error | `pub.flow:getLastError` | Retrieves last error details into pipeline |
+
+- **Note:** Unlike the publisher's catch block, no EXIT statement follows `getLastError`. The error is retrieved but not re-raised; the outer SEQUENCE will exit on DONE (i.e., silently completes without propagating failure).
+
+---
+
+# 4. Data Models
+
+## 4.1 `Demo_PurchaseOrder.documents:purchaseOrder_In`
+
+Inbound canonical purchase order document used as the published event payload on the Broker.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `deliveryAddress` | String | java.lang.String | Delivery address for the purchase order |
+| `paymentTerms` | String | java.lang.String | Payment terms (value is Base64-encoded at point of processing) |
+| `requestedDeliveryDate` | String | java.lang.String | Requested date for delivery |
+| `notes` | String | java.lang.String | Free-text notes associated with the purchase order |
+
+## 4.2 `Demo_PurchaseOrder.documents:purchaseOrder_Out`
+
+Outbound purchase order response document returned from `processPurchaseOrder`.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `response` | Document (IData) | IData | Wrapper record for response fields |
+| `response/status` | String | java.lang.String | Processing status indicator |
+| `response/poNumber` | String | java.lang.String | Purchase order number assigned or confirmed |
+| `response/acknowledgementID` | String | java.lang.String | Unique acknowledgement identifier |
+| `response/processedDate` | String | java.lang.String | Date/time when the purchase order was processed |
+| `response/message` | String | java.lang.String | Human-readable status or result message |
+
+## 4.3 `Demo_Emp.doc:employee`
+
+Represents a single employee record as parsed from the source JSON file.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `id` | Object | java.lang.Long | Unique employee identifier |
+| `firstName` | String | java.lang.String | Employee first name |
+| `lastName` | String | java.lang.String | Employee last name |
+| `age` | Object | java.lang.Long | Employee age |
+| `department` | String | java.lang.String | Department the employee belongs to |
+| `position` | String | java.lang.String | Employee job position/title |
+| `email` | String | java.lang.String | Employee email address |
+| `phone` | String | java.lang.String | Employee phone number |
+| `address` | Document (IData) | IData | Nested address record |
+| `address/street` | String | java.lang.String | Street address |
+| `address/city` | String | java.lang.String | City |
+| `address/state` | String | java.lang.String | State |
+| `address/zip` | String | java.lang.String | Postal/ZIP code |
+| `fullTime` | Object | java.lang.Boolean | `true` if full-time employee; `false` if part-time |
+| `skills` | String[] | java.lang.String[] | Array of skill strings |
+
+## 4.4 `Demo_Emp.doc:employeeByType`
+
+Categorised employee document grouping employees into full-time and part-time lists.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `fullTime` | Document[] (IData[]) | IData[] | Array of full-time employee records |
+| `fullTime[n]/id` | Object | java.lang.Long | Employee ID |
+| `fullTime[n]/name` | String | java.lang.String | Employee name |
+| `fullTime[n]/age` | Object | java.lang.Long | Employee age |
+| `fullTime[n]/department` | String | java.lang.String | Department |
+| `fullTime[n]/position` | String | java.lang.String | Position/title |
+| `fullTime[n]/email` | String | java.lang.String | Email address |
+| `fullTime[n]/phone` | String | java.lang.String | Phone number |
+| `fullTime[n]/skills` | String[] | java.lang.String[] | Skills array |
+| `partTime` | Document[] (IData[]) | IData[] | Array of part-time employee records |
+| `partTime[n]/id` | Object | java.lang.Long | Employee ID |
+| `partTime[n]/name` | String | java.lang.String | Employee name |
+| `partTime[n]/age` | Object | java.lang.Long | Employee age |
+| `partTime[n]/department` | String | java.lang.String | Department |
+| `partTime[n]/position` | String | java.lang.String | Position/title |
+| `partTime[n]/email` | String | java.lang.String | Email address |
+| `partTime[n]/phone` | String | java.lang.String | Phone number |
+| `partTime[n]/skills` | String[] | java.lang.String[] | Skills array |
+
+**Note:** The `name` field in `employeeByType` sub-records is a combined/mapped field, whereas `Demo_Emp.doc:employee` uses `firstName`/`lastName` separately. The mapping service `mapEmployeeDetailsToType` is responsible for this transformation.
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `Demo_PurchaseOrder.utils:mapPurchaseOrder`
+
+**Package:** Demo_PurchaseOrder | **Service Type:** Flow (inferred — not a built-in)
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | *(pipeline pass-through — no explicit mapping in caller)* | — | Full pipeline inherited |
+| Output | *(pipeline pass-through — no explicit output mapping in caller)* | — | Full pipeline returned |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Source files for this service are not included in the provided metadata.
+- Called immediately after `pub.string:compareStrings` in the publisher flow; receives the full current pipeline including `po_in`, `string` (decoded payment terms), and `isEqual`.
+- Expected to perform transformation logic on the purchase order data — likely maps fields from `po_in` to `po_out` or prepares the canonical document for publication.
+- No explicit input/output mapping nodes are defined in the calling flow's INVOKE node, meaning the entire pipeline is passed in and returned as-is with additions/modifications made internally by this service.
+
+---
+
+## 5.2 `Demo_Emp.map:mapEmployeeDetailsToType`
+
+**Package:** Demo_Emp | **Service Type:** Flow/Map (inferred)
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `employeeDetails` | Document Array | `Demo_Emp.doc:employee[]` |
+| Output | `employeeByType` | Document | `Demo_Emp.doc:employeeByType` |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Source files for this service are not included in the provided metadata.
+- Receives the flat `employeeDetails[]` array (each element is a `Demo_Emp.doc:employee` record with a `fullTime` Boolean field).
+- Iterates over the array and separates records into two sub-lists: `fullTime[]` (where `employee/fullTime == true`) and `partTime[]` (where `employee/fullTime == false`).
+- Transforms field names: `firstName`/`lastName` in the source `employee` document are likely concatenated or mapped to the `name` field present in `employeeByType/fullTime[]` and `partTime[]`.
+- Returns the structured `employeeByType` document.
+
+---
+
+## 5.3 `Demo_Emp.map:mapEmployeeTypeToJSONString`
+
+**Package:** Demo_Emp | **Service Type:** Flow/Map (inferred)
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `employeeByType` | Document | `Demo_Emp.doc:employeeByType` |
+| Output | `employeeTypeJSONString` | String | — |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- Source files for this service are not included in the provided metadata.
+- Receives the classified `employeeByType` document.
+- Internally invokes `pub.json:documentToJSONString` (or equivalent) to serialise the document to a JSON string.
+- Returns `employeeTypeJSONString` as a plain JSON-formatted String.
+- The returned string is subsequently used as the `fileDetails/data` payload for FTP delivery.
+
+---
+
+## 5.4 `Demo_CommonUtils.ftp:putFTPFiles`
+
+**Package:** Demo_CommonUtils | **Service Type:** Flow (inferred utility)
+
+### 5.4.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ftpParams` | Document | Inline (closed record) |
+| Input | `ftpParams/host` | String | FTP server hostname or IP |
+| Input | `ftpParams/port` | String | FTP server port |
+| Input | `ftpParams/username` | String | FTP authentication username |
+| Input | `ftpParams/password` | String | FTP authentication password |
+| Input | `fileDetails` | Document | Inline (closed record) |
+| Input | `fileDetails/data` | String | File content to write |
+| Input | `fileDetails/filename` | String | Target filename on FTP server |
+| Input | `fileDetails/remoteDir` | String | Remote directory on FTP server |
+| Output | `outputResults` | Document | Inline (closed record) |
+| Output | `outputResults/status` | String | Result status code (e.g. `200` for success) |
+| Output | `outputResults/statusMessage` | String | Human-readable result or error message |
+
+### 5.4.2 Implementation Notes / Internal Flow Steps
+
+- Source files for this service are not included in the provided metadata.
+- Establishes an FTP connection to the host/port using the provided credentials.
+- Navigates to or creates the specified `remoteDir`.
+- Writes the `data` string content to a new file named `filename` in the remote directory.
+- Returns an `outputResults` document with `status` (200 on success, other code on failure) and `statusMessage`.
+- The calling service (`processEmployeeDetails`) branches on `outputResults/status` and logs errors for non-200 results.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.string:base64Decode` | Decodes a Base64-encoded string; input: `string`; output: `value` (byte[]) |
+| `pub.string:bytesToString` | Converts a byte array to a String; input: `bytes` (Object/byte[]); output: `string` |
+| `pub.string:compareStrings` | Compares two strings for equality; input: `inString1`, `inString2`; output: `isEqual` (String: "true"/"false") |
+| `pub.math:addInts` | Adds two integer values supplied as strings; input: `num1`, `num2` (Strings); output: `value` (String) |
+| `pub.math:max` | Returns the maximum of two numeric values (no explicit mapping in flow) |
+| `pub.math:min` | Returns the minimum of two numeric values (no explicit mapping in flow) |
+| `pub.jms:send` | Sends a JMS message to a configured destination (queue or topic) using a named connection alias |
+| `pub.flow:getLastError` | Retrieves the last error that occurred in the flow; populates `lastError` document in pipeline |
+| `pub.file:getFile` | Reads a file from the local file system; input: `filename`, `loadAs`; output: `body` document |
+| `pub.json:jsonStringToDocument` | Parses a JSON string into an IData document; input: `jsonString`; output: `document` |
+| `pub.flow:debugLog` | Writes a message to the IS server debug/log; input: `message`, optional `function` and `level` |
+| `pub.list:sizeOfList` | Returns the count of elements in a list/array; input: `fromList`; output: `size` (String) |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+## `processPurchaseOrder`
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `po_in` | Document (recref: `purchaseOrder_In`) | Created (via MAP OVERWRITE) | Step 1 — Initialise Document |
+| `po_in/deliveryAddress` | String | Set to `""` | Step 1 — Initialise Document |
+| `po_in/paymentTerms` | String | Set to `""` | Step 1 — Initialise Document |
+| `po_in/requestedDeliveryDate` | String | Set to `""` | Step 1 — Initialise Document |
+| `po_in/notes` | String | Set to `""` | Step 1 — Initialise Document |
+| `value` (byte[]) | Object | Created | Step 2 — base64Decode (output) |
+| `string` | String | Created | Step 3 — bytesToString (output) |
+| `value` (byte[]) | Object | Deleted | Step 3 — bytesToString (output MAPDELETE) |
+| `bytes` | Object | Deleted | Step 3 — bytesToString (output MAPDELETE) |
+| `isEqual` | String | Created | Step 4 — compareStrings (output) |
+| `string` | String | Deleted | Step 4 — compareStrings (output MAPDELETE) |
+| `inString1` | String | Deleted | Step 4 — compareStrings (output MAPDELETE) |
+| `inString2` | String | Deleted | Step 4 — compareStrings (output MAPDELETE) |
+| `value` (String) | String | Created (True branch only) | Step 6 — addInts (output) |
+| `num1` | String | Created then Deleted | Step 6 — addInts input/output |
+| `num2` | String | Created then Deleted | Step 6 — addInts input/output |
+| `lastError` | Document | Created (catch only) | Step 8 — getLastError |
+
+## `processEmployeeDetails`
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `body` | Document | Created | Step 10 — getFile (output) |
+| `body/string` | String | Created | Step 10 — getFile (output) |
+| `filename` | String | Created then Deleted | Step 10 — getFile input/output |
+| `loadAs` | String | Created then Deleted | Step 10 — getFile input/output |
+| `employeeDetails[]` | Document Array (recref: `employee[]`) | Created | Step 11 — jsonStringToDocument (output) |
+| `jsonString` | String | Created then Deleted | Step 11 — jsonStringToDocument output MAPDELETE |
+| `body` | Document | Deleted | Step 11 — jsonStringToDocument output MAPDELETE |
+| `document` | Document | Created then Deleted | Step 11 — jsonStringToDocument output MAPDELETE |
+| `employeeByType` | Document (recref: `employeeByType`) | Created | Step 13 — mapEmployeeDetailsToType (output) |
+| `totalFullTimeEmpCount` | String | Created | Step 14 — sizeOfList (output, True branch) |
+| `fromList[]` | Object Array | Created then Deleted | Step 14 — sizeOfList input/output |
+| `size` | String | Created then Deleted | Step 14 — sizeOfList output (after copy) |
+| `totalPartTimeEmpCount` | String | Created | Step 15 — sizeOfList (output, True branch) |
+| `employeeTypeJSONString` | String | Created | Step 17 — mapEmployeeTypeToJSONString (output) |
+| `ftpParams` | Document | Created then Deleted | Step 18 — putFTPFiles input; Step 20 — cleanup MAP |
+| `fileDetails` | Document | Created then Deleted | Step 18 — putFTPFiles input; Step 20 — cleanup MAP |
+| `outputResults` | Document | Created | Step 18 — putFTPFiles (output); retained as service output |
+| `outputResults/status` | String | Created | Step 18 — putFTPFiles (output) |
+| `outputResults/statusMessage` | String | Created | Step 18 — putFTPFiles (output) |
+| `employeeDetails[]` | Document Array | Deleted | Step 20 — cleanup MAP |
+| `employeeByType` | Document | Deleted | Step 20 — cleanup MAP |
+| `employeeTypeJSONString` | String | Deleted | Step 20 — cleanup MAP |
+| `ftpParams` | Document | Deleted | Step 20 — cleanup MAP |
+| `fileDetails` | Document | Deleted | Step 20 — cleanup MAP |
+| `totalFullTimeEmpCount` | String | Retained as output | Step 20 — not deleted |
+| `totalPartTimeEmpCount` | String | Retained as output | Step 20 — not deleted |
+| `lastError` | Document | Created (catch only) | Step 21 — getLastError |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Publisher — Flow-Level Exception Catch (`processPurchaseOrder`)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service in the Try SEQUENCE (EXIT-ON="FAILURE") raises an exception or returns FAILURE signal |
+| Catch Mechanism | Inner SEQUENCE with EXIT-ON="DONE" wraps `pub.flow:getLastError` and an EXIT node |
+| Service Called | `pub.flow:getLastError` |
+| Result / Outcome | The error details are loaded into `lastError` pipeline document; an EXIT FAILURE is then raised with `FAILURE-MESSAGE="%lastError/error%"`, propagating the exception to the caller |
+| Error Surfacing | Caller (HTTP REST client) receives a FAILURE response; error message includes the IS-generated error string |
+
+## 8.2 Subscriber — Missing Employee Data Guard (`processEmployeeDetails`)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `employeeDetails[]` array is null or empty after JSON parsing (i.e., source file contains no valid employee records) |
+| Catch Mechanism | BRANCH on `/employeeDetails` with `$default` branch handling the missing-data case |
+| Service Called | `pub.flow:debugLog` with message `"Input employee details are missing, process ends."` |
+| Result / Outcome | Service exits cleanly with EXIT SUCCESS signal; no output is populated; pipeline terminates gracefully without error |
+
+## 8.3 Subscriber — FTP Transfer Failure (`processEmployeeDetails`)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `Demo_CommonUtils.ftp:putFTPFiles` returns a non-200 `outputResults/status` |
+| Catch Mechanism | BRANCH on `/outputResults/status` with `$default` branch |
+| Service Called | `pub.flow:debugLog` with interpolated message: `"FTP Error: %outputResults/status% - %outputResults/statusMessage%"` |
+| Result / Outcome | Error is logged to the IS debug log; processing continues to the cleanup MAP; the service completes normally (does not re-raise failure); `outputResults` with the error status is returned as the service output |
+
+## 8.4 Subscriber — Flow-Level Exception Catch (`processEmployeeDetails`)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service in the Try SEQUENCE raises an exception or returns FAILURE |
+| Catch Mechanism | Inner SEQUENCE with EXIT-ON="DONE" wraps `pub.flow:getLastError` only |
+| Service Called | `pub.flow:getLastError` |
+| Result / Outcome | Error details are retrieved into the pipeline; **no EXIT statement follows**, so the error is silently absorbed; the outer SEQUENCE exits on DONE without propagating failure to the Broker trigger |
+| Risk Note | Silent failure absorption means FTP errors or upstream exceptions will not cause JMS message redelivery; this should be reviewed if guaranteed delivery is required |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 JMS Connection Alias
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Alias Name | `DEFAULT_IS_JMS_CONNECTION` | Must exist on the Integration Server; used by both `pub.jms:send` (publisher) and trigger `subPOOrder` |
+| Connection Type | JMS (webMethods Broker or Universal Messaging) | Must support topic-based pub/sub |
+| Destination Name | `EmpOrder` | Topic must be created on the Broker/UM server before deployment |
+| Destination Type | TOPIC | Not QUEUE |
+| Authentication | Per broker configuration | Credentials managed in IS admin console under Messaging > JMS Connections |
+
+## 9.2 FTP Server Connection Parameters
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ftpParams/host` | FTP server hostname or IP address | Currently hardcoded as empty string in flow — must be externalised to configuration |
+| `ftpParams/port` | FTP server port (typically `21`) | Currently hardcoded as empty string — must be configured |
+| `ftpParams/username` | FTP authentication username | Currently hardcoded as empty string — must be configured; consider IS password store |
+| `ftpParams/password` | FTP authentication password | Currently hardcoded as empty string — must be configured using IS Extended Settings or password alias |
+| `fileDetails/remoteDir` | `.` (current/root directory on FTP server) | Can be changed to an absolute path as needed |
+| `fileDetails/filename` | `employeeTypeData.json` | Static — change if dynamic naming is required |
+
+## 9.3 Source File Path
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| File Path | `.\\source.json` | Relative path from IS working directory (typically `<IS_HOME>/instances/<instance>/`); must be accessible by the IS server process |
+| File Format | Valid JSON array of employee objects | Must conform to `Demo_Emp.doc:employee` structure |
+| File Encoding | UTF-8 (default for `pub.file:getFile` with `loadAs=string`) | Ensure source file is UTF-8 encoded |
+
+**Expected JSON input format example:**
+
+```json
+[
+  {
+    "id": 1001,
+    "firstName": "Jane",
+    "lastName": "Smith",
+    "age": 34,
+    "department": "Engineering",
+    "position": "Senior Developer",
+    "email": "jane.smith@example.com",
+    "phone": "+1-555-0101",
+    "address": {
+      "street": "123 Main St",
+      "city": "Springfield",
+      "state": "IL",
+      "zip": "62701"
+    },
+    "fullTime": true,
+    "skills": ["Java", "webMethods", "REST"]
+  },
+  {
+    "id": 1002,
+    "firstName": "Bob",
+    "lastName": "Jones",
+    "age": 28,
+    "department": "Marketing",
+    "position": "Analyst",
+    "email": "bob.jones@example.com",
+    "phone": "+1-555-0102",
+    "address": {
+      "street": "456 Oak Ave",
+      "city": "Springfield",
+      "state": "IL",
+      "zip": "62702"
+    },
+    "fullTime": false,
+    "skills": ["Excel", "Analytics"]
+  }
+]
+```
+
+## 9.4 JMS Trigger Configuration (`subPOOrder`)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Trigger FQN | `Demo_PurchaseOrder.triggers:subPOOrder` | Must be enabled post-deployment (currently `enabled=false` in metadata) |
+| Connection Alias | `DEFAULT_IS_JMS_CONNECTION` | Same alias as publisher |
+| Subscribed Destination | `EmpOrder` (TOPIC, type=1) | Must match publisher's `destinationName` |
+| Routing Service | `Demo_Emp.service:processEmployeeDetails` | Package `Demo_Emp` must be deployed and active |
+| Execute User | `Administrator` | Change to a service account for production |
+| Max Concurrent Threads | 1 | Serial processing; adjust for throughput requirements |
+| Prefetch Size | 10 | Number of messages prefetched from broker |
+| Acknowledge Mode | 2 | AUTO_ACKNOWLEDGE (value 2) |
+| Redelivery Max | 0 | No redelivery on failure — review for production |
+
+**Important:** The trigger is deployed in a **disabled state** (`<Boolean name="enabled">false</Boolean>`). It must be explicitly enabled via IS Administrator console or WMIO deployment automation before messages will be consumed.
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create inbound REST endpoint** — Expose an HTTP endpoint accepting DELETE, GET, PATCH, POST, and PUT methods; bind to a handler function equivalent to `processPurchaseOrder`.
+2. **Initialise canonical purchase order object** — On invocation, create a purchase order object with fields: `deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, `notes`; initialise all to empty strings (overriding any inbound values per current flow behaviour — validate if this is the intended behaviour).
+3. **Base64-decode `paymentTerms`** — Apply Base64 decode to the `paymentTerms` field value and convert the resulting bytes to a UTF-8 string.
+4. **Compare `deliveryAddress` and `notes`** — Perform a string equality check between the two fields; store the boolean result.
+5. **Invoke purchase order mapping logic** — Apply the `mapPurchaseOrder` transformation (rebuild or migrate the logic from `Demo_PurchaseOrder.utils:mapPurchaseOrder`); this operates on the full pipeline context.
+6. **Conditional integer arithmetic** — If `deliveryAddress == notes` (equality is true): compute `12 + 21 = 33` and store result; otherwise invoke `max` and `min` operations (current flow has no explicit inputs/outputs — treat as placeholder).
+7. **Publish message to message broker** — Send a message to a topic named `EmpOrder` on the configured JMS/messaging infrastructure using connection `DEFAULT_IS_JMS_CONNECTION`. Current message body is the static string `"Hello"` — consider replacing with actual payload.
+8. **Implement error handling** — Wrap all logic in try/catch; on exception, propagate failure with the error message to the caller.
+9. **Create message consumer/trigger** — Subscribe to the `EmpOrder` topic; on message receipt, invoke the employee processing handler.
+10. **Read employee file** — Read `.\source.json` from the IS working directory as a UTF-8 string.
+11. **Parse JSON to employee list** — Deserialise the JSON array into a list of typed `employee` objects matching `Demo_Emp.doc:employee` schema.
+12. **Guard against empty input** — If the employee list is null or empty, log a warning message (`"Input employee details are missing, process ends."`) and exit without error.
+13. **Classify employees by type** — Rebuild `mapEmployeeDetailsToType`: iterate the employee list, split into `fullTime[]` and `partTime[]` sub-lists based on the `fullTime` boolean field; map `firstName`/`lastName` to a combined `name` field in the output structure.
+14. **Count employees per type** — Compute `totalFullTimeEmpCount` = size of `fullTime[]` (if non-empty); compute `totalPartTimeEmpCount` = size of `partTime[]` (if non-empty).
+15. **Log employee counts** — Write a debug log entry with both counts.
+16. **Serialise classified employees to JSON** — Rebuild `mapEmployeeTypeToJSONString`: serialise the `employeeByType` object to a JSON string (`employeeTypeJSONString`).
+17. **Transfer file to FTP** — Rebuild `putFTPFiles`: open FTP connection to configured host/port with credentials; navigate to/create remote directory `.`; write `employeeTypeJSONString` as file `employeeTypeData.json`; return status 200 on success.
+18. **Handle FTP result** — On non-200 status, log `"FTP Error: {status} - {statusMessage}"`. On 200, proceed.
+19. **Clean up intermediate variables** — Remove transient objects (`ftpParams`, `fileDetails`, `employeeDetails[]`, `employeeByType`, `employeeTypeJSONString`) from scope; return `outputResults`, `totalPartTimeEmpCount`, `totalFullTimeEmpCount`.
+20. **Implement subscriber catch/error handling** — Catch any unhandled exceptions; retrieve error details; log or handle appropriately (note: current implementation silently absorbs errors — review for production).
+
+## 10.2 Key Business Rules
+
+- The `po_in` document fields are **all overwritten to empty strings** by a static initialiser MAP step, regardless of what is passed in. This means the inbound `po_in` input parameter is effectively ignored in the current implementation. This must be verified as intended before migration.
+- The `paymentTerms` field is treated as a **Base64-encoded value** at the point of processing.
+- The comparison `deliveryAddress == notes` (`compareStrings`) drives a conditional path — the `True` branch executes `addInts(12, 21)`, while the `$default` branch executes `max` and `min` with no inputs mapped. Both branches appear to be placeholder/demo logic.
+- The JMS message body published to the Broker is a **hardcoded string `"Hello"`** — the actual `po_in` document is not embedded in the message. This is likely demo/placeholder behaviour and will need to be replaced with the real purchase order payload.
+- **Employee data source is a static local file** (`.\source.json`) — the file path is hardcoded and relative to the IS working directory. There is no dynamic filename or directory selection.
+- **FTP credentials are hardcoded as empty strings** in the flow — they must be externalised to configuration or a secure credential store before deployment.
+- If `employeeDetails[]` is null or empty after parsing, the service exits with **SUCCESS** (not FAILURE) — missing data is treated as a graceful no-op.
+- Full-time vs. part-time classification is driven by the **`fullTime` boolean field** on each `employee` record.
+- The count of full-time and part-time employees is only computed if the respective sub-list is **non-null** (BRANCH on `/./ ` pattern) — if either list is absent, the corresponding count variable will not exist in the pipeline output.
+- FTP delivery failures are **logged but not raised as exceptions** — the service will still return SUCCESS even if the FTP transfer fails. This must be reviewed for production reliability.
+- The trigger `subPOOrder` is **deployed disabled** — manual activation is required.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `processPurchaseOrder` | Demo_PurchaseOrder | Flow Service — publisher entry point |
+| `mapPurchaseOrder` | Demo_PurchaseOrder | Flow Service (utils namespace) — custom PO mapping |
+| `purchaseOrder_In` | Demo_PurchaseOrder | Document Type — canonical PO inbound |
+| `purchaseOrder_Out` | Demo_PurchaseOrder | Document Type — canonical PO outbound |
+| `subPOOrder` | Demo_PurchaseOrder | JMS Trigger — subscribes to `EmpOrder` topic |
+| `processEmployeeDetails` | Demo_Emp | Flow Service — subscriber processing |
+| `mapEmployeeDetailsToType` | Demo_Emp | Flow/Map Service — employee classification |
+| `mapEmployeeTypeToJSONString` | Demo_Emp | Flow/Map Service — JSON serialisation |
+| `employee` | Demo_Emp | Document Type (doc namespace) — single employee record |
+| `employeeByType` | Demo_Emp | Document Type (doc namespace) — classified employees |
+| `putFTPFiles` | Demo_CommonUtils | Flow Service (ftp namespace) — FTP file transfer utility |
+| `DEFAULT_IS_JMS_CONNECTION` | IS Server Config | JMS Connection Alias — must be configured in IS admin |
+| `EmpOrder` | Broker / UM Server | JMS Topic — must be created on messaging infrastructure |
+| `source.json` | File System | Source data file — must exist at `.\source.json` relative to IS |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for interface INT_00002, from the initial HTTP REST invocation by EBMS through to file delivery on the FTP server. The flow is inherently asynchronous — the publisher and subscriber are decoupled by the webMethods Broker JMS topic. The publisher returns to the caller after successfully sending the JMS message; the subscriber processes

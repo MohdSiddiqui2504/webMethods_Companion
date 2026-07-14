@@ -1,0 +1,369 @@
+# Integration Design Document
+## KS ERP Item Master — Get, Publish & Receive Flow
+
+---
+
+## 1. Overview
+
+This document describes the end-to-end integration starting at **`KS.ERP:getAndPublishItemMasterById`** and ending at **`KS.ERP.services:receiveKsErpItemMasterMessaging`**. The integration retrieves an Item Master record by ID, publishes it as a document onto a webMethods Broker (message bus), and a trigger-based subscriber service receives and processes it — ultimately delivering a file to an FTP server.
+
+---
+
+## 2. Package & Namespace Structure
+
+| Package | Namespace | Role |
+|---|---|---|
+| `KsErpItemMasterMessaging` | `KS.ERP` | Publisher side — retrieve & publish |
+| `KsErpItemMasterMessagingSub` | `KS.ERP.services`, `KS.ERP.triggers` | Subscriber side — receive & process |
+| `KsErpItemMaster` | `KS.ERP` | Item Master retrieval (mock) |
+| `KsErpCommon` | `KS.commons` | Shared utilities & data types |
+
+---
+
+## 3. Shared Data Types
+
+### 3.1 `KS.commons:resultType`
+A standard result envelope used throughout all services.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `code` | string (integer) | Yes | `0` = success; `< 0` = transient error; `> 0` = permanent error |
+| `description` | string | No | Human-readable result message |
+| `businessContext` | string | No | Key-value context string (e.g. `itemMasterId=X,key=val`) |
+| `annotations` | string[] | No | Optional annotation array |
+| `nestedResults[]` | record | No | Array of `{discriminant, result}` nested results |
+| `caughtErrors[]` | `pub.event:exceptionInfo` | No | Captured exception objects |
+
+### 3.2 `KS.ERP:ItemMaster`
+Canonical Item Master document.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `itemId` | string | Yes | Internal item identifier |
+| `manufacturerItemId` | string | Yes | Manufacturer's item ID |
+| `customerItemId` | string | No | Customer-specific item ID |
+| `bServiceIndicator` | boolean | Yes | Default: `false` |
+
+### 3.3 `KS.ERP:ShowItemMaster`
+The publishable document (wraps `ItemMaster`). This is the document type placed onto the Broker and consumed by the trigger.
+
+| Field | Type | Notes |
+|---|---|---|
+| `ItemMaster` | `KS.ERP:ItemMaster` | Nested Item Master record |
+
+---
+
+## 4. End-to-End Flow Sequence
+
+```
+[Caller]
+   │
+   ▼
+KS.ERP:getAndPublishItemMasterById        (KsErpItemMasterMessaging)
+   │  1. Init result record
+   │  2. Set custom context ID
+   │  3. TRY:
+   │     a. Call KS.ERP:getItemMasterById  → populates ShowItemMaster
+   │     b. [Simulate exception — divide by zero — dev/test artefact]
+   │     c. BRANCH on getItemMasterByTypeResult/code:
+   │        case "0": Call KS.ERP:publishShowItemMaster
+   │                    BRANCH on publishShowItemMasterResult/code:
+   │                      case "0": set getAndPublishItemMasterByIdResult = success
+   │                      default:  set getItemMasterByTypeResult.code = -1 (publish error)
+   │        (no other cases handled)
+   │  4. CATCH: capture lastError → result.caughtErrors[0]
+   │            call KS.commons:logPipelineinAudit
+   │
+   ▼
+KS.ERP:publishShowItemMaster              (KsErpItemMasterMessaging)
+   │  1. Init result record
+   │  2. TRY:
+   │     a. pub.publish:publish
+   │        - documentTypeName = "KS.ERP:ShowItemMaster"
+   │        - document = ShowItemMasterToPublish (cast to generic record)
+   │     b. On success: set code=0, description="ShowItemMaster(itemId=X) successfully published"
+   │  3. CATCH: capture lastError → result.caughtErrors[0]
+   │            set code=-1, description="Unexpected exception caught"
+   │
+   ▼  [webMethods Broker — document type: KS.ERP:ShowItemMaster]
+   │
+   ▼
+KS.ERP.triggers:KsErpItemMasterMessaging_1   (KsErpItemMasterMessagingSub)
+   │  Trigger conditions:
+   │    Condition1: messageType=KS.ERP:ShowItemMaster → KS.ERP.services:receiveKsErpItemMasterMessaging
+   │    Condition2: messageType=KS.ERP:ShowItemMaster → KS.SAP:receiveKSSlaveMessageService
+   │  concurrent=true, maxConcurrentThreads=1
+   │
+   ▼
+KS.ERP.services:receiveKsErpItemMasterMessaging   (KsErpItemMasterMessagingSub)
+   │  1. Init result record
+   │  2. TRY:
+   │     a. KS.ERP:isReachable        → sets isAvailable = "true" (mock)
+   │     b. KS.commons:logPipelineinAudit
+   │     c. Demo_CommonUtils.ftp:putFTPFiles
+   │        - ftpParams: host, port, username, password (hardcoded)
+   │        - fileDetails: data, filename, remoteDir
+   │  3. CATCH: capture lastError → publishShowItemMasterResult.caughtErrors[0]
+   │            EXIT flow with FAILURE
+```
+
+---
+
+## 5. Service-by-Service Detail
+
+---
+
+### 5.1 `KS.ERP:getAndPublishItemMasterById`
+
+**Input:**
+
+| Field | Type | Required |
+|---|---|---|
+| `itemMasterId` | string | Yes |
+
+**Output:**
+
+| Field | Type |
+|---|---|
+| `getAndPublishItemMasterByIdResult` | `KS.commons:resultType` |
+
+**Audit Fields (recorded to IS audit log):**
+
+| Direction | Pipeline Field | Audit Label |
+|---|---|---|
+| Input | `itemMasterId` | `itemMasterId` |
+| Output | `getAndPublishItemMasterByIdResult/description` | `resultDescription` |
+| Output | `getAndPublishItemMasterByIdResult/code` | `resultCode` |
+| Output | `getAndPublishItemMasterByIdResult/businessContext` | `businessContext` |
+
+**Step-by-step logic:**
+
+| Step | Action | Detail |
+|---|---|---|
+| 1 | Init result | `getAndPublishItemMasterByIdResult.code = 1`, `description = "Initialized"` |
+| 2 | Init businessContext | `businessContext = "itemMasterId=%itemMasterId%,someOtherKey=SomeOtherValue"` (variable substitution) |
+| 3 | Set custom context ID | `pub.flow:setCustomContextID` with `id = "getAndPubItemId_%itemMasterId%"` |
+| 4 | TRY sequence | EXIT-ON=FAILURE |
+| 4a | Call `KS.ERP:getItemMasterById` | Pass `itemMasterId` through; outputs `ShowItemMaster`, `getItemMasterByTypeResult` |
+| 4b | Simulate divide-by-zero | `pub.math:divideInts(1, 0)` — **intentional exception for test purposes** |
+| 4c | BRANCH on `getItemMasterByTypeResult/code` | |
+| → case `"0"` | Call `KS.ERP:publishShowItemMaster` | Map `ShowItemMaster(KS.ERP:ItemMaster)` → `ShowItemMasterToPublish(KS.ERP:ShowItemMaster)` |
+| → case `"0"` publish success | Set final result: `code=0`, `description="ItemMaster(itemMasterId=%itemMasterId%) obtained and published successfully."` | |
+| → publish default (non-zero) | Set `getItemMasterByTypeResult.code = -1`, `description = "the publish service returned an error"` | |
+| 5 | CATCH | `pub.flow:getLastError` → set `code=-1`, `description="Unexpected exception caught"`, copy `lastError` → `caughtErrors[0]` |
+| 6 | CATCH tail | Call `KS.commons:logPipelineinAudit` (logs pipeline state to audit) |
+
+---
+
+### 5.2 `KS.ERP:getItemMasterById` *(mock)*
+
+**Input:**
+
+| Field | Type |
+|---|---|
+| `itemMasterId` | string |
+
+**Output:**
+
+| Field | Type |
+|---|---|
+| `ShowItemMaster` | `KS.ERP:ItemMaster` |
+| `getItemMasterByTypeResult` | `KS.commons:resultType` |
+
+**Mapping (all hardcoded mock values):**
+
+| Source | Target | Value |
+|---|---|---|
+| `itemMasterId` (pipeline) | `ShowItemMaster/itemId` | pass-through |
+| hardcoded | `ShowItemMaster/manufacturerItemId` | `"1234B"` |
+| hardcoded | `ShowItemMaster/customerItemId` | `"acdb4"` |
+| hardcoded | `ShowItemMaster/bServiceIndicator` | `"false"` |
+| hardcoded | `getItemMasterByTypeResult/code` | `"0"` |
+| hardcoded | `getItemMasterByTypeResult/description` | `"Moked Response"` |
+
+---
+
+### 5.3 `KS.ERP:publishShowItemMaster`
+
+**Input:**
+
+| Field | Type |
+|---|---|
+| `ShowItemMasterToPublish` | `KS.ERP:ShowItemMaster` |
+
+**Output:**
+
+| Field | Type |
+|---|---|
+| `publishShowItemMasterResult` | `KS.commons:resultType` |
+
+**Step-by-step logic:**
+
+| Step | Action | Detail |
+|---|---|---|
+| 1 | Init result | `code=1`, `description="Initialized"` |
+| 2 | TRY: `pub.publish:publish` | Publish document onto Broker |
+| 3 | On success | `code=0`, `description="ShowItemMaster(itemId=%ShowItemMasterToPublish/ItemMaster/itemId%) successfully published"` |
+| 4 | CATCH | `code=-1`, `description="Unexpected exception caught"`, copy `lastError` → `caughtErrors[0]` |
+
+**Publish call mapping:**
+
+| Source | Target (pub.publish:publish input) |
+|---|---|
+| `ShowItemMasterToPublish` (KS.ERP:ShowItemMaster) | `document` (generic record) |
+| hardcoded `"KS.ERP:ShowItemMaster"` | `documentTypeName` |
+
+---
+
+### 5.4 `KS.ERP.triggers:KsErpItemMasterMessaging_1`
+
+**Type:** webMethods Broker Trigger
+
+| Property | Value |
+|---|---|
+| Trigger type | `broker-trigger` |
+| Concurrent | `true` |
+| Max concurrent threads | `1` |
+| Transport ack size | `1` |
+| Redelivery max | `0` (no retry) |
+| Redelivery delay | `10000 ms` |
+| On redelivery failure | `0` |
+
+**Conditions:**
+
+| Condition | Document Type | Filter | Handler Service |
+|---|---|---|---|
+| Condition1 | `KS.ERP:ShowItemMaster` | *(none)* | `KS.ERP.services:receiveKsErpItemMasterMessaging` |
+| Condition2 | `KS.ERP:ShowItemMaster` | *(none)* | `KS.SAP:receiveKSSlaveMessageService` |
+
+> ⚠️ Both conditions subscribe to the **same** document type with **no filter**. Every published `KS.ERP:ShowItemMaster` document will invoke **both** handler services.
+
+---
+
+### 5.5 `KS.ERP.services:receiveKsErpItemMasterMessaging`
+
+**Input (delivered by trigger):**
+
+| Field | Type |
+|---|---|
+| `ShowItemMaster` | `KS.ERP:ShowItemMaster` |
+
+**Output:** *(none — trigger subscriber)*
+
+**Step-by-step logic:**
+
+| Step | Action | Detail |
+|---|---|---|
+| 1 | Init result | `publishShowItemMasterResult.code=1`, `description="Initialized"` |
+| 2 | Call `KS.ERP:isReachable` | Returns `isAvailable = "true"` (mock — always true) |
+| 3 | Call `KS.commons:logPipelineinAudit` | Logs current pipeline state |
+| 4 | Call `Demo_CommonUtils.ftp:putFTPFiles` | Deliver file via FTP |
+| 5 | CATCH | Capture `lastError` → `publishShowItemMasterResult.caughtErrors[0]`, then EXIT flow with FAILURE using error message from `caughtErrors[0]/error` |
+
+**FTP call — source-to-target mapping:**
+
+| Source | Target | Value / Origin |
+|---|---|---|
+| hardcoded | `ftpParams/host` | `"123.10.34.66"` |
+| hardcoded | `ftpParams/port` | `"5555"` |
+| hardcoded | `ftpParams/username` | `"Administrator"` |
+| hardcoded | `ftpParams/password` | `"hello"` |
+| `ShowItemMaster/ItemMaster/bServiceIndicator` | `fileDetails/data` | mapped from pipeline |
+| hardcoded | `fileDetails/filename` | `"employee.txt"` |
+| *(not mapped)* | `fileDetails/remoteDir` | not set in flow |
+
+---
+
+### 5.6 `KS.commons:logPipelineinAudit`
+
+A utility service that formats and writes the `logMessage` field to the IS server log using `pub.flow:debugLog`.
+
+**Input:**
+
+| Field | Type |
+|---|---|
+| `logMessage` | string |
+
+**Output:** *(none)*
+
+**Internal transformation steps:**
+
+| Step | Service | Logic |
+|---|---|---|
+| 1 | `pub.string:padLeft` | Pad `logMessage` left with `*` to width `50` |
+| 2 | `pub.string:concat` | Prepend `"LOG MESSAGE:"` → `"LOG MESSAGE:" + logMessage` |
+| 3 | `pub.string:padRight` | Pad result right with `*` to width `70` |
+| 4 | `pub.flow:debugLog` | Write formatted string to IS server log |
+| CATCH | `pub.flow:getLastError` + EXIT FAILURE | Re-throw any error |
+
+> **Note:** In the calling flows, `logPipelineinAudit` is invoked **without** setting `logMessage` — meaning it logs whatever `logMessage` happens to be in the pipeline at that point (or null). This appears to be used as a lightweight pipeline snapshot tool rather than a targeted log message.
+
+---
+
+## 6. Complete Field Mapping Summary
+
+### Publisher chain: `getAndPublishItemMasterById` → Broker
+
+| Step | Source Field | Target Field | Transformation |
+|---|---|---|---|
+| Init | literal `1` | `getAndPublishItemMasterByIdResult/code` | hardcoded |
+| Init | literal `"Initialized"` | `getAndPublishItemMasterByIdResult/description` | hardcoded |
+| Init | `"itemMasterId=%itemMasterId%,someOtherKey=SomeOtherValue"` | `getAndPublishItemMasterByIdResult/businessContext` | variable substitution |
+| setContextID | `"getAndPubItemId_%itemMasterId%"` | `pub.flow:setCustomContextID/id` | variable substitution |
+| getItemMasterById | `itemMasterId` (pipeline) | `ShowItemMaster/itemId` | direct copy |
+| getItemMasterById | literal `"1234B"` | `ShowItemMaster/manufacturerItemId` | hardcoded mock |
+| getItemMasterById | literal `"acdb4"` | `ShowItemMaster/customerItemId` | hardcoded mock |
+| getItemMasterById | literal `"false"` | `ShowItemMaster/bServiceIndicator` | hardcoded mock |
+| getItemMasterById | literal `"0"` | `getItemMasterByTypeResult/code` | hardcoded mock |
+| publishShowItemMaster | `ShowItemMaster (KS.ERP:ItemMaster)` | `ShowItemMasterToPublish (KS.ERP:ShowItemMaster)` | record copy / type cast |
+| publish | `ShowItemMasterToPublish` | `pub.publish/document` | record copy |
+| publish | literal `"KS.ERP:ShowItemMaster"` | `pub.publish/documentTypeName` | hardcoded |
+| success | literal `"0"` | `publishShowItemMasterResult/code` | hardcoded |
+| success | `"ShowItemMaster(itemId=%ShowItemMasterToPublish/ItemMaster/itemId%) successfully published"` | `publishShowItemMasterResult/description` | variable substitution |
+| outer success | literal `"0"` | `getAndPublishItemMasterByIdResult/code` | hardcoded |
+| outer success | `"ItemMaster(itemMasterId=%itemMasterId%) obtained and published successfully."` | `getAndPublishItemMasterByIdResult/description` | variable substitution |
+
+### Subscriber: Broker → `receiveKsErpItemMasterMessaging` → FTP
+
+| Source Field | Target Field | Transformation |
+|---|---|---|
+| `KS.ERP:ShowItemMaster` (from Broker) | `ShowItemMaster` (pipeline) | delivered by trigger |
+| `ShowItemMaster/ItemMaster/bServiceIndicator` | `fileDetails/data` | direct copy |
+| literal `"123.10.34.66"` | `ftpParams/host` | hardcoded |
+| literal `"5555"` | `ftpParams/port` | hardcoded |
+| literal `"Administrator"` | `ftpParams/username` | hardcoded |
+| literal `"hello"` | `ftpParams/password` | hardcoded |
+| literal `"employee.txt"` | `fileDetails/filename` | hardcoded |
+
+---
+
+## 7. Error Handling Pattern
+
+All services follow a consistent **TRY/CATCH** pattern:
+
+| Phase | Behaviour |
+|---|---|
+| **TRY** | Main logic; EXIT-ON=FAILURE causes jump to CATCH on any exception |
+| **CATCH** | `pub.flow:getLastError` populates `lastError` (`pub.event:exceptionInfo`) |
+| **CATCH** | `lastError` is copied to `result.caughtErrors[0]` |
+| **CATCH** | Result `code` set to `-1` (transient error) |
+| **CATCH** | Result `description` set to `"Unexpected exception caught"` |
+| **Subscriber CATCH** | Additionally calls `EXIT FROM=$flow SIGNAL=FAILURE` to signal trigger redelivery/failure |
+
+---
+
+## 8. Key Design Notes for Re-implementation
+
+1. **Mock data**: `getItemMasterById` and `isReachable` are stubs. In a real implementation these would call an ERP system API.
+
+2. **Intentional exception**: The `pub.math:divideInts(1,0)` call inside `getAndPublishItemMasterById` is a **test artefact** that forces the CATCH branch. In production this should be removed; the BRANCH logic on `getItemMasterByTypeResult/code` is the real flow control.
+
+3. **Messaging transport**: webMethods Broker publish/subscribe. In Python this would be replaced with a message broker (e.g. Kafka, RabbitMQ, or AWS SNS/SQS). The document type `KS.ERP:ShowItemMaster` maps to a topic/queue name.
+
+4. **Dual subscriber**: The trigger routes the same message to **two independent consumers** (`receiveKsErpItemMasterMessaging` and `KS.SAP:receiveKSSlaveMessageService`). In a Python re-implementation, use a fan-out pattern (e.g. SNS → multiple SQS queues, or Kafka consumer groups).
+
+5. **FTP credentials are hardcoded** in `receiveKsErpItemMasterMessaging`. These should be externalised to configuration/secrets management.
+
+6. **Result code convention**: `0` = success, negative = transient/retryable error, positive = permanent/non-retryable error. This pattern should be preserved in re-implementation.
+
+7. **Audit/logging**: `logPipelineinAudit` is a pipeline-state logger. In Python, replace with structured logging (e.g. JSON log entry with all relevant pipeline fields).

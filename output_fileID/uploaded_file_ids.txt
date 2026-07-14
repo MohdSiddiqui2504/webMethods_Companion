@@ -1,0 +1,60 @@
+
+================================================================================
+[ Token Count Cache ]  (updated: 2026-03-15 15:43:46)
+================================================================================
+TXT File                                      Token Count
+--------------------------------------------- -----------
+Demo_Emp.txt                                  80757
+Demo_PurchaseOrder.txt                        56616
+KSCanonicalMessages.txt                       1369
+KSCanonicals.txt                              10295
+KsErpCommon.txt                               19121
+KsErpItemMaster.txt                           6985
+KsErpItemMasterMessaging.txt                  36319
+KsErpItemMasterMessagingSub.txt               13592
+KsErpItemSlaveMessagingSub.txt                21573
+ManExternalPhotoProcessingConsumer.txt        75252
+ManExternalPhotoProcessingProvider.txt        168578
+ManExternalPhotoProcessingTrigger.txt         2739
+ManIdentityServices.txt                       152762
+ManPhotoManagementSystem.txt                  330713
+ManRegCustRealTimeConsumer.txt                327648
+ManRegCustRealTimeProvider.txt                320382
+ManRegCustRealTimeSAPConsumer.txt             41508
+ManSapWebPlatformProvider.txt                 11041075
+
+
+================================================================================
+Upload Session : 2026-03-15 15:44:54
+Total Uploaded : 18 file(s)
+================================================================================
+TXT File                                      File ID                             Size (bytes)
+--------------------------------------------- ----------------------------------- ------------
+Demo_Emp.txt                                  file_011CZ4FkQupCJD93gmh5juZU       263712
+Demo_PurchaseOrder.txt                        file_011CZ4FkWc84BL2WcGC43AZr       182281
+KSCanonicalMessages.txt                       file_011CZ4FkZh9yJAir66mBPxkX       4675
+KSCanonicals.txt                              file_011CZ4FkdFixbcTQi838ctzC       36564
+KsErpCommon.txt                               file_011CZ4Fki8us9CvbE2HByjXL       61622
+KsErpItemMaster.txt                           file_011CZ4FknwduQzWgSWSWes3K       22774
+KsErpItemMasterMessaging.txt                  file_011CZ4FkskMmdhEDSvhBWAW9       117757
+KsErpItemMasterMessagingSub.txt               file_011CZ4FkxeHN3sSTkBNDGoth       44030
+KsErpItemSlaveMessagingSub.txt                file_011CZ4Fm49gHKwBRpeTR3aQ9       68018
+ManExternalPhotoProcessingConsumer.txt        file_011CZ4FmBJHv3zc9zDx4Khsh       240038
+ManExternalPhotoProcessingProvider.txt        file_011CZ4FmMWD2p3kPzhPJYkd3       516365
+ManExternalPhotoProcessingTrigger.txt         file_011CZ4FmQsN4s19a4QwtUCwM       9779
+ManIdentityServices.txt                       file_011CZ4FmhjsKuCzetj4iQ4k6       483359
+ManPhotoManagementSystem.txt                  file_011CZ4Fmyq1eLa8Zz8M3tq8x       1066119
+ManRegCustRealTimeConsumer.txt                file_011CZ4Fn6uefAqrcyRKTWZWE       1093036
+ManRegCustRealTimeProvider.txt                file_011CZ4FnDyo4viCjjBc1DLKB       1066461
+ManRegCustRealTimeSAPConsumer.txt             file_011CZ4FnHVPg56KCz8zDmSqq       130087
+ManSapWebPlatformProvider.txt                 file_011CZ4FpzynnqKQrWUiSz6Cz       36821136
+
+
+================================================================================
+Upload Session : 2026-05-12 13:12:45
+Total Uploaded : 1 file(s)
+================================================================================
+TXT File                                      File ID                             Size (bytes)
+--------------------------------------------- ----------------------------------- ------------
+Demo_PurchaseOrder.txt                        file_011CawwicaKKtcGhxYGiE2gk       182281
+

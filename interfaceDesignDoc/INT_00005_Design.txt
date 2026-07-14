@@ -1,0 +1,769 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `KS.SAP:receiveKSSlaveMessageService`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00005 |
+| Source Package | KsErpItemSlaveMessagingSub |
+| Source Service | receiveKSSlaveMessageService |
+| Source System | External Application |
+| FQN (Top-Level Service) | KS.SAP:receiveKSSlaveMessageService |
+| Protocol(s) | HTTP REST (inbound DELETE / GET / PATCH / POST / PUT) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT |
+| Internal Call Chain | receiveKSSlaveMessageService |
+| End-to-End Flow Description | SOURCE (KsErpItemSlaveMessagingSub): The 'receiveKSSlaveMessageService' service is the top-level entry point. Sends request to HTTP/REST endpoint. |
+| Target / End Service | KS.SAP:receiveKSSlaveMessageService |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | KsErpItemSlaveMessagingSub |
+| Audit Level | (not configured — off) |
+| Retry Max | 0 |
+| Circuit Breaker | Disabled |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+`KS.SAP:receiveKSSlaveMessageService` is the top-level entry point for the KS ERP Item Slave Messaging integration interface (INT_00005). Its business purpose is to receive an inbound `ShowItemMaster` document from an external application caller via HTTP REST, perform a series of data validation and enrichment operations on the item master payload, and ultimately forward the processed data to a SAP target endpoint via an outbound HTTP POST call.
+
+The service operates as a synchronous request-response integration. Upon invocation, it:
+
+1. Accepts a structured `ShowItemMaster` document, which encapsulates an `ItemMaster` record containing item identification and classification data.
+2. Validates whether the item's `itemId` field is numeric.
+3. Depending on the outcome of that validation, either enriches the `itemId` by adding an integer offset (value `5`) using `pub.math:addInts`, or falls through to a default branch that formats a descriptive message using key `ItemMaster` attributes (`customerItemId`, `manufacturerItemId`, `bServiceIndicator`) via `pub.string:messageFormat`.
+4. Captures the current date/time as a process start timestamp and emits a debug log entry recording when the sub-service was triggered.
+5. Constructs and dispatches an outbound HTTP POST request to a target URL sourced dynamically from the `ShowItemMaster` document (specifically from the `KnownProviders[0].Provider.Addresses[0].attentionOfName` field), with the response body loaded as a stream.
+6. In the event of any failure within the Try block, a Catch sequence captures the last error and re-raises it as a flow FAILURE, propagating the error message to the caller.
+
+The integration targets SAP as the downstream system and is part of the `KsErpItemSlaveMessagingSub` package.
+
+## 1.2 Service Description from Source
+
+> *(The `node_comment` field in `node.ndf` is empty — no developer description text was provided in the source files.)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Entry** — Service is invoked with a `ShowItemMaster` (type `KS.ERP:ShowItemMaster`) document in the pipeline.
+2. **Step 1 — Numeric Check (`pub.string:isNumber`)** — Extracts `ShowItemMaster/ItemMaster/itemId` and tests whether it is a numeric string; result stored in pipeline variable `isNumber`.
+3. **Step 2 — Branch on `isNumber`** — Evaluates the `isNumber` flag:
+   - **Branch `true`** — Invokes `pub.math:addInts` with `num1 = itemId` and a hardcoded `num2 = 5`; writes the integer sum back into `ShowItemMaster/ItemMaster/itemId`.
+   - **Branch `$default`** — Invokes `pub.string:messageFormat` with `argumentList[0] = customerItemId`, `argumentList[1] = manufacturerItemId`, `argumentList[3] = bServiceIndicator`; stores formatted output in pipeline variable `formatMessage`.
+4. **Step 3 — Get Current Date (`pub.date:getCurrentDateString`)** — Retrieves the current date/time using pattern `ddMMYYY'T'hh:mm:SS`; stores result in `currentDate_StartTime`.
+5. **Step 4 — Debug Log (`pub.flow:debugLog`)** — Logs the message `** Sub service is triggered on : %currentDate_StartTime%***` with variable substitution; cleans up `currentDate_StartTime` and `message` from the pipeline.
+6. **Step 5 — Outbound HTTP POST (`pub.client:http`)** — Dynamically resolves target URL from `ShowItemMaster/ItemMaster/KnownProviders[Provider]/Addresses[attentionOfName]`; sets HTTP method to `post` and `loadAs` to `stream`; dispatches the request to SAP.
+7. **Catch Block** — On any failure in the Try sequence: invokes `pub.flow:getLastError` and re-signals FAILURE with `%lastError/error%`.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ShowItemMaster` | Record (document reference → `KS.ERP:ShowItemMaster`) | The top-level item master document received from the external calling application. Contains a nested `ItemMaster` record (type `KS.ERP:ItemMaster`) with all item identification, classification, and provider/address data required for processing and routing. |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(none defined)* | — | The `sig_out` section in `node.ndf` defines no output fields. The service does not return a structured response document to the caller; all pipeline variables are cleaned up internally before the service exits. |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (svc_type: flow, svc_subtype: default) |
+| Stateless | Yes |
+| Audit Level | Off (auditoption: 0; audit_level: off) |
+| Audit on Error | true |
+| Audit on Start Execution | false |
+| Audit on Stop Execution | false |
+| Retry Max | 0 |
+| Retry Interval | 0 ms |
+| Circuit Breaker Enabled | false |
+| Circuit Breaker Failure Event | 1 |
+| Circuit Breaker Timeout Period | 60 s |
+| Circuit Breaker Failure Threshold | 5 |
+| Circuit Breaker Failure Period | 60 s |
+| Circuit Breaker Reset Period | 300 s |
+| Circuit Breaker Open Action | 1 |
+| Circuit Breaker Cancel Thread on Timeout | false |
+| Max Concurrent Requests | 20 |
+| Concurrent Request Limit Enabled | false |
+| HTTP Methods Allowed | TRACE, HEAD, DELETE, POST, GET, OPTIONS, PUT, PATCH |
+| Caching | No |
+| Pipeline Cleanup | true (CLEANUP="true" on FLOW element) |
+| Input Validation | none |
+| Output Validation | none |
+| Pipeline Option | 1 |
+| System Service | No |
+| Check Internal ACLs | No |
+
+---
+
+# 3. Detailed Flow Logic
+
+The flow is structured as a classic **Try/Catch** pattern implemented via two nested `SEQUENCE` blocks inside an outer `SEQUENCE (EXIT-ON="SUCCESS")`. The **Try** sequence (`EXIT-ON="FAILURE"`) contains all business logic steps; if any step within it raises an error the outer sequence transitions to the **Catch** sequence (`EXIT-ON="DONE"`), which retrieves the error and re-raises it as a flow-level failure. Within the Try block, a `BRANCH` step provides conditional branching based on the result of a numeric validation check.
+
+---
+
+### 3.1 Step 1 — Invoke `pub.string:isNumber` (Numeric Validation)
+
+**Service called:** `pub.string:isNumber` (webMethods built-in)
+
+**Purpose:** Determines whether the `itemId` field from the incoming `ItemMaster` document is a numeric string. The result drives subsequent conditional processing.
+
+**Input Mapping:**
+
+| Source Field (Pipeline) | Target Parameter | Notes |
+|---|---|---|
+| `ShowItemMaster/ItemMaster/itemId` | `inString` | Mapped via MAPCOPY from the `KS.ERP:ShowItemMaster` document reference |
+
+**Output Mapping:**
+
+| Source Parameter | Target (Pipeline) | Notes |
+|---|---|---|
+| *(isNumber output record)* | `isNumber` (string) | The `isNumber` flag (`"true"` or `"false"`) is captured in the pipeline |
+| — | `inString` | Deleted from pipeline via MAPDELETE after output mapping |
+
+**Business Logic:** The `itemId` value is extracted from the nested `ShowItemMaster → ItemMaster → itemId` path and passed to the built-in validator. The `inString` intermediary variable is immediately cleaned up after the call.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.string:isNumber` | webMethods built-in |
+| Input field path | `ShowItemMaster/ItemMaster/itemId` | Sourced from `KS.ERP:ShowItemMaster` document |
+| Output captured | `isNumber` (string: "true"/"false") | Drives BRANCH in Step 2 |
+| Cleanup | `inString` deleted | Pipeline hygiene |
+
+---
+
+### 3.2 Step 2 — BRANCH on `isNumber`
+
+**Purpose:** Routes processing based on whether `itemId` is numeric. Two branches are defined: `true` (numeric path) and `$default` (non-numeric / fallthrough path).
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Switch variable | `isNumber` | Set by Step 1 |
+| Branch `true` | Invoke `pub.math:addInts` | Numeric enrichment path |
+| Branch `$default` | Invoke `pub.string:messageFormat` | Non-numeric / default path |
+
+---
+
+#### 3.2.1 Branch `true` — Invoke `pub.math:addInts` (Integer Addition)
+
+**Service called:** `pub.math:addInts` (webMethods built-in)
+
+**Purpose:** Adds a hardcoded offset of `5` to the numeric `itemId` and writes the result back into the `ItemMaster` document, effectively incrementing the item identifier.
+
+**Input Mapping:**
+
+| Source | Target Parameter | Notes |
+|---|---|---|
+| `ShowItemMaster/ItemMaster/itemId` | `num1` | Mapped via MAPCOPY |
+| Hardcoded value `"5"` | `num2` | Set via MAPSET (static literal) |
+
+**Output Mapping:**
+
+| Source Parameter | Target (Pipeline) | Notes |
+|---|---|---|
+| `value` (sum result) | `ShowItemMaster/ItemMaster/itemId` | Sum written back into the document |
+| — | `num1`, `num2`, `value` | All three deleted via MAPDELETE (cleanup) |
+
+**Business Logic:** When `itemId` is confirmed numeric, the service increments it by `5`. The result overwrites the original `itemId` in the `ShowItemMaster` document, so downstream steps operate on the enriched value.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.math:addInts` | webMethods built-in |
+| `num1` | `ShowItemMaster/ItemMaster/itemId` | Source item ID |
+| `num2` | `"5"` (static) | Fixed offset value |
+| Result written to | `ShowItemMaster/ItemMaster/itemId` | Overwrites original |
+| Cleanup | `num1`, `num2`, `value` deleted | Pipeline hygiene |
+
+---
+
+#### 3.2.2 Branch `$default` — Invoke `pub.string:messageFormat` (Message Formatting)
+
+**Sequence:** `$default` (EXIT-ON="FAILURE")
+
+**Service called:** `pub.string:messageFormat` (webMethods built-in)
+
+**Purpose:** Constructs a formatted message string from selected `ItemMaster` fields when `itemId` is not numeric. The formatted output is stored in `formatMessage` for downstream use.
+
+**Input Mapping:**
+
+| Source Field (Pipeline) | Target Parameter | Index | Notes |
+|---|---|---|---|
+| `ShowItemMaster/ItemMaster/customerItemId` | `argumentList[0]` | 0 | Customer-facing item ID |
+| `ShowItemMaster/ItemMaster/manufacturerItemId` | `argumentList[1]` | 1 | Manufacturer item ID |
+| `ShowItemMaster/ItemMaster/bServiceIndicator` | `argumentList[3]` | 3 | Service indicator flag |
+| *(pattern not mapped in INPUT — no MAPSET for pattern observed in this branch)* | `pattern` | — | Pattern not explicitly set in input map; relies on pipeline state or default |
+
+**Output Mapping:**
+
+| Source Parameter | Target (Pipeline) | Notes |
+|---|---|---|
+| `value` (formatted string) | `formatMessage` | Stored for downstream reference |
+| — | `argumentList`, `isNumber`, `value` | All deleted via MAPDELETE (cleanup) |
+
+**Business Logic:** Three `ItemMaster` attributes are inserted into argument positions 0, 1, and 3 of the `argumentList` (note: position 2 is intentionally skipped/absent in the mapping). The resulting formatted message is stored in `formatMessage`.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.string:messageFormat` | webMethods built-in |
+| `argumentList[0]` | `customerItemId` | |
+| `argumentList[1]` | `manufacturerItemId` | |
+| `argumentList[2]` | *(not mapped)* | Gap — no argument assigned |
+| `argumentList[3]` | `bServiceIndicator` | |
+| Output variable | `formatMessage` | Carries formatted string forward |
+| Cleanup | `argumentList`, `isNumber`, `value` deleted | |
+
+---
+
+### 3.3 Step 3 — Invoke `pub.date:getCurrentDateString` (Timestamp Capture)
+
+**Service called:** `pub.date:getCurrentDateString` (webMethods built-in)
+
+**Purpose:** Retrieves the current date and time formatted as a string using a hardcoded pattern, to be used as a process start timestamp in the subsequent debug log entry.
+
+**Input Mapping:**
+
+| Source | Target Parameter | Notes |
+|---|---|---|
+| Hardcoded `"ddMMYYY'T'hh:mm:SS"` | `pattern` | Set via MAPSET (static literal) |
+| *(not set)* | `timezone` | Optional — not provided |
+| *(not set)* | `locale` | Optional — not provided |
+
+**Output Mapping:**
+
+| Source Parameter | Target (Pipeline) | Notes |
+|---|---|---|
+| `value` | `currentDate_StartTime` | Renamed for clarity |
+| — | `value`, `pattern` | Both deleted via MAPDELETE (cleanup) |
+
+**Business Logic:** The timestamp pattern `ddMMYYY'T'hh:mm:SS` is hardcoded. Note: `YYY` is a non-standard year token (standard Java SimpleDateFormat uses `yyyy`); this may be a configuration defect resulting in unexpected year formatting. The result is stored as `currentDate_StartTime` for use in the debug log.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.date:getCurrentDateString` | webMethods built-in |
+| Pattern | `ddMMYYY'T'hh:mm:SS` | Potentially non-standard year token `YYY` — see Section 8 |
+| Output variable | `currentDate_StartTime` | Stored for log message interpolation |
+| Cleanup | `value`, `pattern` deleted | |
+
+---
+
+### 3.4 Step 4 — Invoke `pub.flow:debugLog` (Diagnostic Logging)
+
+**Service called:** `pub.flow:debugLog` (webMethods built-in)
+
+**Purpose:** Writes a diagnostic log message to the Integration Server server log, recording the timestamp at which the sub-service was triggered.
+
+**Input Mapping:**
+
+| Source | Target Parameter | Notes |
+|---|---|---|
+| `"** Sub service is triggered on : %currentDate_StartTime%***"` | `message` | Set via MAPSET with VARIABLES="true" — variable substitution enabled; `%currentDate_StartTime%` is replaced at runtime |
+| *(not set)* | `function` | Optional — not provided |
+| *(not set)* | `level` | Optional — defaults to server default log level |
+
+**Output Mapping:**
+
+| Pipeline Variable | Action | Notes |
+|---|---|---|
+| `currentDate_StartTime` | Deleted via MAPDELETE | Cleanup after use |
+| `message` | Deleted via MAPDELETE | Cleanup after use |
+
+**Business Logic:** The log message template uses webMethods pipeline variable substitution (`%variableName%`) to embed the `currentDate_StartTime` value inline. No log level is explicitly set, so the message is emitted at the server's configured default level.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.flow:debugLog` | webMethods built-in |
+| Message template | `** Sub service is triggered on : %currentDate_StartTime%***` | Variable substitution active |
+| Log level | Not set (default) | |
+| Cleanup | `currentDate_StartTime`, `message` deleted | |
+
+---
+
+### 3.5 Step 5 — Invoke `pub.client:http` (Outbound HTTP POST to SAP)
+
+**Service called:** `pub.client:http` (webMethods built-in)
+
+**Purpose:** Dispatches an outbound HTTP POST request to the SAP target system. The target URL is resolved dynamically from the `ShowItemMaster` document's provider address data.
+
+**Input Mapping:**
+
+| Source | Target Parameter | Notes |
+|---|---|---|
+| `ShowItemMaster/ItemMaster/KnownProviders[Provider]/Addresses[attentionOfName]` | `url` | Dynamically sourced URL from nested document structure |
+| Hardcoded `"post"` | `method` | Set via MAPSET; HTTP POST method |
+| Hardcoded `"stream"` | `loadAs` | Set via MAPSET; response body loaded as stream |
+| *(not mapped)* | `data` | HTTP body — record defined but no explicit MAPCOPY observed |
+| *(not mapped)* | `auth` | Optional — not provided |
+| *(not mapped)* | `headers` | Optional — not provided |
+| *(not mapped)* | `timeout` | Optional — not provided |
+| *(not mapped)* | `connectTimeout` | Optional — not provided |
+| *(not mapped)* | `maxKeepAliveConnections` | Optional — not provided |
+| *(not mapped)* | `keepAliveTimeout` | Optional — not provided |
+| *(not mapped)* | `newSession` | Optional — not provided |
+| *(not mapped)* | `trustStore` | Optional — not provided |
+| *(not mapped)* | `keyStoreAlias` | Optional — not provided |
+| *(not mapped)* | `keyAlias` | Optional — not provided |
+| *(not mapped)* | `hostNameVerification` | Optional — not provided |
+| *(not mapped)* | `cipherSuites` | Optional — not provided |
+| *(not mapped)* | `checkCRL` | Optional — not provided |
+| *(not mapped)* | `proxyAlias` | Optional — not provided |
+| *(not mapped)* | `followRedirect` | Optional — not provided |
+
+**Output Mapping:** No explicit OUTPUT MAP step is defined after this INVOKE; the HTTP response is not mapped or consumed within the flow.
+
+**Business Logic:** The target URL is drawn from a deeply nested path within the `ShowItemMaster` document: `KnownProviders → Provider (KS.ERP:PartyMaster) → Addresses (KS.ERP.commons:address) → attentionOfName`. This represents an unconventional field re-use — a name/attention field is being used to carry a URL. No authentication parameters, TLS configuration, or request body content are mapped, indicating either that these are supplied via server-level defaults or that this represents an incomplete/in-development configuration.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.client:http` | webMethods built-in HTTP client |
+| URL source | `ShowItemMaster/ItemMaster/KnownProviders[Provider]/Addresses[attentionOfName]` | Dynamic — unconventional field re-use |
+| HTTP method | `post` (hardcoded) | |
+| loadAs | `stream` | Response consumed as stream |
+| data / body | Not explicitly mapped | May be empty POST or using a default |
+| Auth / TLS / Headers | Not configured | Potential security concern — see Section 8 |
+| Response handling | Not mapped | HTTP response not processed |
+
+---
+
+### 3.6 Step 6 — Catch Sequence (Error Handler)
+
+**Sequence:** Catch (`EXIT-ON="DONE"`)
+
+**Purpose:** Intercepts any failure propagated from the Try sequence, retrieves the error detail, and re-raises it as a flow-level FAILURE.
+
+**Services called:**
+- `pub.flow:getLastError` — retrieves the most recent error from the Integration Server error stack into the pipeline (output mapped to pipeline but no specific target fields defined in the output MAP).
+- `EXIT` node — signals `FAILURE` with message `%lastError/error%` (pipeline variable substitution referencing the error record retrieved from `pub.flow:getLastError`).
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Trigger condition | Any FAILURE within Try sequence | |
+| Error retrieval service | `pub.flow:getLastError` | Populates `lastError` record in pipeline |
+| Re-raise mechanism | EXIT SIGNAL="FAILURE" | Propagates `%lastError/error%` to caller |
+| Error message source | `lastError/error` | Field from `pub.flow:getLastError` output |
+
+---
+
+# 4. Data Models
+
+## 4.1 `KS.ERP:ShowItemMaster`
+
+This is the top-level input document type. It wraps the `ItemMaster` record and is the sole declared input to `receiveKSSlaveMessageService`. It is referenced as a `recref` (record reference / document reference) throughout the flow's input and output maps.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `ShowItemMaster` | Record (document reference) | IData | Root wrapper document. References `KS.ERP:ShowItemMaster`. Closed record (rec_closed=true). |
+| `ShowItemMaster/ItemMaster` | Record (document reference) | IData | Nested item master data record. References `KS.ERP:ItemMaster`. |
+| `ShowItemMaster/ItemMaster/itemId` | String | String | Item identifier. Used as the target of the `isNumber` check and the `addInts` arithmetic enrichment. Written back after addition. |
+| `ShowItemMaster/ItemMaster/customerItemId` | String | String | Customer-specific item identifier. Used as `argumentList[0]` in `messageFormat` (default branch). |
+| `ShowItemMaster/ItemMaster/manufacturerItemId` | String | String | Manufacturer-assigned item identifier. Used as `argumentList[1]` in `messageFormat` (default branch). |
+| `ShowItemMaster/ItemMaster/bServiceIndicator` | String | String | Boolean/flag indicating service classification. Used as `argumentList[3]` in `messageFormat` (default branch). |
+| `ShowItemMaster/ItemMaster/KnownProviders` | Array of Record | IData[] | List of known providers associated with the item. Array dimension inferred from MAPCOPY path notation (`2;1`). |
+| `ShowItemMaster/ItemMaster/KnownProviders[]/Provider` | Record (document reference) | IData | Individual provider record. References `KS.ERP:PartyMaster`. |
+| `ShowItemMaster/ItemMaster/KnownProviders[]/Provider/Addresses` | Array of Record (document reference) | IData[] | List of addresses associated with the provider. References `KS.ERP.commons:address`. Array dimension inferred from path notation. |
+| `ShowItemMaster/ItemMaster/KnownProviders[]/Provider/Addresses[]/attentionOfName` | String | String | Attention-of / address name field. **Re-purposed in this flow to carry the outbound HTTP target URL** for the SAP endpoint. |
+
+> **Note:** Fields listed above are those explicitly referenced in the flow's MAPCOPY and MAPSET instructions. The full schemas of `KS.ERP:ShowItemMaster`, `KS.ERP:ItemMaster`, `KS.ERP:PartyMaster`, and `KS.ERP.commons:address` may contain additional fields not accessed by this service.
+
+---
+
+## 4.2 Pipeline Intermediary Variables (Non-Document)
+
+These are transient string variables that exist in the pipeline during processing but are not part of any formal document type declaration.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `isNumber` | String | String | Result of `pub.string:isNumber` — `"true"` if `itemId` is numeric, otherwise not `"true"`. Drives the BRANCH. |
+| `inString` | String | String | Transient copy of `itemId` passed to `pub.string:isNumber`. Deleted after output mapping. |
+| `num1` | String | String | Transient — holds `itemId` value passed as first operand to `pub.math:addInts`. Deleted after output mapping. |
+| `num2` | String | String | Transient — hardcoded value `"5"` passed as second operand to `pub.math:addInts`. Deleted after output mapping. |
+| `value` | String | String | Output of `pub.math:addInts` (sum) and `pub.string:messageFormat` (formatted string) and `pub.date:getCurrentDateString` (date string). Reused across steps; deleted after each use. |
+| `argumentList` | String[] | String[] | Input argument array for `pub.string:messageFormat`. Populated from `customerItemId` [0], `manufacturerItemId` [1], `bServiceIndicator` [3]. Deleted after output mapping. |
+| `formatMessage` | String | String | Stores the output of `pub.string:messageFormat`. Persists in the pipeline through the HTTP call step; not explicitly deleted in the observed flow steps. |
+| `pattern` | String | String | Date format pattern `"ddMMYYY'T'hh:mm:SS"` passed to `pub.date:getCurrentDateString`. Deleted after output mapping. |
+| `currentDate_StartTime` | String | String | Current date/time string from `pub.date:getCurrentDateString`. Used in debug log message interpolation. Deleted after `pub.flow:debugLog`. |
+| `message` | String | String | Debug log message string, constructed with variable substitution. Deleted after `pub.flow:debugLog`. |
+| `lastError` | Record | IData | Error record populated by `pub.flow:getLastError` in the Catch block. Contains `error` field referenced in EXIT message. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `KS.SAP:receiveKSSlaveMessageService`
+
+> **Note:** Based on the provided source files, `KS.SAP:receiveKSSlaveMessageService` is itself the only service in the call chain. The flow does not invoke any custom (non-`pub.*`) sub-services. All invoked services are webMethods platform built-ins (`pub.*`). There are no custom dependent services within package `KsErpItemSlaveMessagingSub` or any other custom package called from within this flow's internal call chain.
+
+The Integration Register Metadata lists the internal call chain as solely `receiveKSSlaveMessageService`, confirming there are no custom sub-service invocations.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ShowItemMaster` | Record (document reference) | `KS.ERP:ShowItemMaster` |
+| Output | *(none declared)* | — | — |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Acts as the sole top-level entry point receiving the `ShowItemMaster` payload.
+- Executes all business logic inline (numeric check, conditional enrichment, timestamp capture, debug logging, outbound HTTP dispatch).
+- Delegates only to webMethods platform built-in services (`pub.*`).
+- Manages its own error handling via Try/Catch sequence construct.
+- Is stateless (`stateless=yes`) — no session or state is persisted between invocations.
+- All significant pipeline variables are explicitly cleaned up via MAPDELETE instructions before service exit.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.string:isNumber` | Evaluates whether a given string (`inString`) represents a valid integer number. Returns `isNumber` as `"true"` or `"false"`. |
+| `pub.math:addInts` | Adds two integer values (`num1`, `num2`) supplied as strings and returns the result as a string in `value`. |
+| `pub.string:messageFormat` | Formats a message string by substituting values from `argumentList` into a `pattern` template (Java `MessageFormat` semantics). Returns the formatted string in `value`. |
+| `pub.date:getCurrentDateString` | Returns the current server date and time formatted according to a supplied `pattern` string. Optionally accepts `timezone` and `locale`. Returns the formatted date string in `value`. |
+| `pub.flow:debugLog` | Writes a message to the Integration Server server log at the specified `level`. Supports pipeline variable substitution in the `message` field when VARIABLES="true" is set on the MAPSET. |
+| `pub.client:http` | Executes an outbound HTTP/HTTPS request. Accepts `url`, `method`, `data`, `headers`, `auth`, TLS configuration parameters, and timeout settings. Returns the HTTP response body (as `bytes` or `stream`), response code, and headers. |
+| `pub.flow:getLastError` | Retrieves the most recent error raised in the current pipeline context. Populates a `lastError` record containing `error` (message), `errorType`, `error.code`, etc. Used in the Catch block. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `ShowItemMaster` | Record (KS.ERP:ShowItemMaster) | Created: on service entry (input signature); Modified: Step 2a (addInts writes back to itemId); Present through all steps | Input → Step 2 (Branch true) → Step 5 (HTTP) |
+| `inString` | String | Created: Step 1 INPUT map (copy of itemId); Deleted: Step 1 OUTPUT map (MAPDELETE) | Step 1 only |
+| `isNumber` | String | Created: Step 1 OUTPUT map; Read: Step 2 BRANCH switch; Deleted: Step 2 $default OUTPUT map (MAPDELETE) | Steps 1–2 |
+| `num1` | String | Created: Step 2a INPUT map (copy of itemId); Deleted: Step 2a OUTPUT map (MAPDELETE) | Step 2a only |
+| `num2` | String | Created: Step 2a INPUT map (MAPSET = "5"); Deleted: Step 2a OUTPUT map (MAPDELETE) | Step 2a only |
+| `value` | String | Created (as addInts sum): Step 2a OUTPUT; Deleted: Step 2a OUTPUT (MAPDELETE); Re-created (as messageFormat result): Step 2b OUTPUT; Deleted: Step 2b OUTPUT (MAPDELETE); Re-created (as date string): Step 3 OUTPUT; Deleted: Step 3 OUTPUT (MAPDELETE) | Steps 2a, 2b, 3 (distinct lifecycle per step) |
+| `argumentList` | String[] | Created: Step 2b INPUT map; Deleted: Step 2b OUTPUT map (MAPDELETE) | Step 2b only |
+| `formatMessage` | String | Created: Step 2b OUTPUT map (copy of messageFormat value); Persists: Steps 3, 4, 5 INPUT maps visible in mapsource; Not explicitly deleted in observed steps | Steps 2b–5 |
+| `pattern` | String | Created: Step 3 INPUT map (MAPSET = "ddMMYYY'T'hh:mm:SS"); Deleted: Step 3 OUTPUT map (MAPDELETE) | Step 3 only |
+| `currentDate_StartTime` | String | Created: Step 3 OUTPUT map (copy of date value); Read: Step 4 INPUT map (MAPSET with VARIABLES=true); Deleted: Step 4 OUTPUT map (MAPDELETE) | Steps 3–4 |
+| `message` | String | Created: Step 4 INPUT map (MAPSET with variable substitution); Deleted: Step 4 OUTPUT map (MAPDELETE) | Step 4 only |
+| `lastError` | Record | Created: Catch Step (pub.flow:getLastError output); Read: EXIT FAILURE-MESSAGE (%lastError/error%); Not explicitly deleted (flow exits) | Catch block only |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Try/Catch Flow Failure — Re-raise
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service invocation or mapping step within the Try `SEQUENCE (EXIT-ON="FAILURE")` raises a runtime exception or service failure |
+| Catch Mechanism | Outer `SEQUENCE (EXIT-ON="DONE")` labelled "Catch" — this sequence executes when the Try sequence exits with FAILURE |
+| Service Called | `pub.flow:getLastError` — retrieves the last error details from the pipeline error context |
+| Re-raise Action | `EXIT FROM="$flow" SIGNAL="FAILURE" FAILURE-MESSAGE="%lastError/error%"` — terminates the entire flow with a FAILURE signal, propagating the original error message to the HTTP caller |
+| Result / Outcome | The calling client receives an HTTP error response. The error message is sourced from the `lastError/error` field, which contains the original exception message |
+| Error Audit | `auditsettings/onError = true` in `node.ndf` — errors are audited even though general audit level is off |
+
+## 8.2 Potential Runtime Risk — Date Pattern Defect
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Execution of `pub.date:getCurrentDateString` with pattern `ddMMYYY'T'hh:mm:SS` |
+| Issue | `YYY` is not a standard Java `SimpleDateFormat` token; standard year formatting requires `yyyy` (4-digit) or `yy` (2-digit). `YYY` represents ISO week-based year (3-digit), which may produce unexpected output |
+| Action | No explicit error handling for this condition; if `pub.date` throws an exception on an invalid pattern, the Try/Catch will intercept it and re-raise as a flow failure |
+| Result / Outcome | Either malformed timestamp in the log message, or a flow failure if the pattern is rejected — both are silent runtime issues not surfaced to the caller as meaningful errors |
+
+## 8.3 Potential Runtime Risk — Missing HTTP Request Body
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Execution of `pub.client:http` with no explicit `data` mapping |
+| Issue | No HTTP request body content is mapped to the `data` parameter. The POST will be dispatched with an empty body, which may be rejected by the SAP endpoint |
+| Action | No explicit handling within the flow; if SAP returns an error HTTP status or if `pub.client:http` throws, the Try/Catch intercepts and re-raises |
+| Result / Outcome | SAP may reject the empty POST; the error is propagated back to the caller via the Catch block's EXIT mechanism |
+
+## 8.4 Potential Runtime Risk — URL from `attentionOfName` Field
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Execution of `pub.client:http` where `url` is sourced from `ShowItemMaster/ItemMaster/KnownProviders[]/Provider/Addresses[]/attentionOfName` |
+| Issue | `attentionOfName` is a person/attention name field in an address record, not a URL field. If this field is absent, null, or contains a non-URL value, the HTTP call will fail |
+| Action | Any failure in `pub.client:http` is caught by the Try/Catch and re-raised as a flow failure |
+| Result / Outcome | Flow failure with HTTP error returned to caller; the root cause (missing/invalid URL) may not be immediately apparent from the error message |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 Outbound HTTP Target URL (SAP Endpoint)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Source Field | `ShowItemMaster/ItemMaster/KnownProviders[0]/Provider/Addresses[0]/attentionOfName` | The SAP endpoint URL must be populated in this field of the inbound document |
+| URL Format | Valid HTTP/HTTPS URL string | e.g., `https://sap-host.domain.com:8080/api/endpoint` |
+| Authentication | Not configured in flow | If SAP requires auth, it must be embedded in the URL or supplied via server-level HTTP alias |
+| TLS/SSL | Not configured in flow | TLS truststore/keystore not set; relies on IS server default SSL configuration |
+| HTTP Method | POST (hardcoded) | Cannot be changed without modifying the flow |
+| Response Format | Stream | Response body is loaded as a stream but not further processed |
+
+**Example expected input document structure:**
+
+```json
+{
+  "ShowItemMaster": {
+    "ItemMaster": {
+      "itemId": "12345",
+      "customerItemId": "CUST-001",
+      "manufacturerItemId": "MFG-XYZ",
+      "bServiceIndicator": "true",
+      "KnownProviders": [
+        {
+          "Provider": {
+            "Addresses": [
+              {
+                "attentionOfName": "https://sap-system.example.com/api/items/receive"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+## 9.2 HTTP REST Endpoint Exposure (Inbound)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Service URL | `/rest/KS/SAP/receiveKSSlaveMessageService` | Standard IS REST URL pattern |
+| Allowed HTTP Methods | DELETE, GET, PATCH, POST, PUT, HEAD, OPTIONS, TRACE | All configured in `allowedHTTPMethods` in node.ndf |
+| Recommended Method | POST (for sending `ShowItemMaster` payload) | |
+| Content-Type | `application/json` (recommended) | IS will parse JSON body into pipeline |
+| Authentication | Configured at IS server/port level | Not specified in service definition |
+| Port | IS HTTP/HTTPS listener port | Default 5555 (HTTP) or 5443 (HTTPS) |
+
+## 9.3 Date Format Pattern
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Current configured pattern | `ddMMYYY'T'hh:mm:SS` | Hardcoded via MAPSET in Step 3 |
+| Recommended corrected pattern | `ddMMyyyy'T'HH:mm:ss` | Fix `YYY`→`yyyy` (year), `hh`→`HH` (24-hr hour), `SS`→`ss` (seconds) |
+| Impact | Affects debug log timestamp only | No downstream data dependency on this value |
+
+## 9.4 Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `KsErpItemSlaveMessagingSub` | Must be deployed and active on the IS instance |
+| Dependent Document Types | `KS.ERP:ShowItemMaster`, `KS.ERP:ItemMaster`, `KS.ERP:PartyMaster`, `KS.ERP.commons:address` | Must be available in `KS.ERP` and `KS.ERP.commons` packages |
+| IS Version | webMethods Integration Server supporting Flow version 3.1 | As declared in flow.xml |
+| Java Sigtype | `java 3.5` | As declared in node.ndf |
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Define the service entry point** — Create a REST-enabled service or API endpoint that accepts an inbound structured document equivalent to `KS.ERP:ShowItemMaster`. Map the HTTP request body to the document.
+
+2. **Extract `itemId`** — Navigate the nested document structure (`ShowItemMaster → ItemMaster → itemId`) and extract the `itemId` string value.
+
+3. **Validate numeric** — Apply a numeric check on `itemId` (equivalent to `isNumber`). In most platforms this is a standard string/regex utility (`^\d+$`).
+
+4. **Conditional branch on numeric result:**
+   - **If `itemId` IS numeric:** Parse `itemId` as an integer, add `5`, convert back to string, and write the result back into the `itemId` field of the document.
+   - **If `itemId` is NOT numeric:** Format a message string using `customerItemId` (arg 0), `manufacturerItemId` (arg 1), and `bServiceIndicator` (arg 3). Note: argument index 2 is intentionally absent. Store the formatted string in a `formatMessage` variable.
+
+5. **Capture process timestamp** — Retrieve the current date/time and format it as a string. Implement the corrected pattern `ddMMyyyy'T'HH:mm:ss` rather than the source `ddMMYYY'T'hh:mm:SS`.
+
+6. **Emit diagnostic log** — Write a log entry: `** Sub service is triggered on : {timestamp}***`.
+
+7. **Construct outbound HTTP request** — Extract the SAP endpoint URL from `ShowItemMaster/ItemMaster/KnownProviders[0]/Provider/Addresses[0]/attentionOfName`. Prepare an HTTP POST request. Note: no request body is currently mapped; clarify with business whether the `ShowItemMaster` document or the `formatMessage` string should form the POST body.
+
+8. **Dispatch HTTP POST** — Send the HTTP POST to the resolved SAP URL. Handle the response as a stream (response content is not processed in the current implementation).
+
+9. **Implement error handling** — Wrap steps 2–8 in a try/catch (or equivalent). On any exception, capture the error message and return/propagate a failure response to the caller. Ensure errors are audited.
+
+10. **Clean up transient variables** — Ensure all intermediary variables (`inString`, `num1`, `num2`, `value`, `argumentList`, `pattern`, `currentDate_StartTime`, `message`) are released after use to avoid memory/pipeline pollution.
+
+11. **Expose as REST endpoint** — Register the service on an HTTP listener accepting DELETE, GET, PATCH, POST, PUT methods (and optionally HEAD, OPTIONS, TRACE).
+
+## 10.2 Key Business Rules
+
+- **Rule 1 — Numeric itemId Enrichment:** If `ShowItemMaster/ItemMaster/itemId` is a numeric string, it must be incremented by exactly `5` (integer addition) and written back into the same field before the SAP call.
+- **Rule 2 — Non-numeric itemId Handling:** If `itemId` is not numeric, a formatted message is constructed from `customerItemId` (position 0), `manufacturerItemId` (position 1), and `bServiceIndicator` (position 3). Position 2 in the argument list is intentionally left empty/null.
+- **Rule 3 — Dynamic SAP URL:** The target SAP endpoint URL is not configured statically; it is sourced dynamically from the `attentionOfName` field of the first address of the first known provider in the item master document.
+- **Rule 4 — HTTP POST Method:** The outbound call to SAP is always HTTP POST regardless of the inbound method used to invoke the service.
+- **Rule 5 — Stream Response:** The SAP HTTP response is loaded as a stream. The current implementation does not process or return the response body.
+- **Rule 6 — No Explicit Request Body:** No explicit request body content is mapped to the outbound HTTP POST. This must be validated with the business/SAP team as a potential defect.
+- **Rule 7 — Error Propagation:** All errors must be caught and re-raised with the original error message to the calling system. The service must not silently swallow exceptions.
+- **Rule 8 — Audit on Error:** Error events must be audited even when general auditing is disabled.
+- **Rule 9 — Stateless Processing:** Each invocation is independent; no session state is retained between calls.
+- **Rule 10 — Pipeline Hygiene:** All transient variables must be explicitly removed from the pipeline after use.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `KS.SAP:receiveKSSlaveMessageService` | `KsErpItemSlaveMessagingSub` | Top-level flow service — subject of this document |
+| `KS.ERP:ShowItemMaster` | `KS.ERP` (inferred) | Document type — top-level input document |
+| `KS.ERP:ItemMaster` | `KS.ERP` (inferred) | Document type — nested within ShowItemMaster |
+| `KS.ERP:PartyMaster` | `KS.ERP` (inferred) | Document type — nested within KnownProviders/Provider |
+| `KS.ERP.commons:address` | `KS.ERP.commons` (inferred) | Document type — nested within Provider/Addresses |
+| `pub.string:isNumber` | `WmPublic` | Built-in — string numeric validation |
+| `pub.math:addInts` | `WmPublic` | Built-in — integer addition |
+| `pub.string:messageFormat` | `WmPublic` | Built-in — message pattern formatting |
+| `pub.date:getCurrentDateString` | `WmPublic` | Built-in — current date/time string |
+| `pub.flow:debugLog` | `WmPublic` | Built-in — server log write |
+| `pub.client:http` | `WmPublic` | Built-in — outbound HTTP client |
+| `pub.flow:getLastError` | `WmPublic` | Built-in — error retrieval |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the end-to-end message flow between all participants in the `INT_00005` integration. The external caller invokes the IS service via HTTP REST; the IS service performs internal processing through webMethods built-ins; and finally dispatches an outbound HTTP POST to the SAP target system. The SAP response is received as a stream but not further processed or returned to the caller.
+
+```
+External Caller          IS: receiveKSSlaveMessageService        WM Built-ins          SAP Target
+      |                             |                                |                      |
+      |--HTTP REST (POST/etc.)----->|                                |                      |
+      |  {ShowItemMaster document}  |                                |                      |
+      |                             |                                |                      |
+      |                             |---pub.string:isNumber--------->|                      |
+      |                             |   (itemId → inString)          |                      |
+      |                             |<--isNumber ("true"/"false")-----|                      |
+      |                             |                                |                      |
+      |                             |--[BRANCH: isNumber == "true"]  |                      |
+      |                             |---pub.math:addInts------------>|                      |
+      |                             |   (itemId + 5)                 |                      |
+      |                             |<--value (sum)------------------|                      |
+      |                             |   (write sum → itemId)         |                      |
+      |                             |                                |                      |
+      |                             |--[BRANCH: $default]            |                      |
+      |                             |---pub.string:messageFormat---->|                      |
+      |                             |   (customerItemId,             |                      |
+      |                             |    manufacturerItemId,         |                      |
+      |                             |    bServiceIndicator)          |                      |
+      |                             |<--value (formatMessage)--------|                      |
+      |                             |                                |                      |
+      |                             |---pub.date:getCurrentDate----->|                      |
+      |                             |   (pattern=ddMMYYY'T'hh:mm:SS) |                      |
+      |                             |<--value (currentDate_StartTime)-|                      |
+      |                             |                                |                      |
+      |                             |---pub.flow:debugLog----------->|                      |
+      |                             |   ("** Sub service triggered   |                      |
+      |                             |    on: {timestamp}***")        |                      |
+      |                             |<-------------------------------|                      |
+      |                             |                                |                      |
+      |                             |---pub.client:http (POST)---------------------------------------->|
+      |                             |   url = attentionOfName value  |                      |          |
+      |                             |   method = post                |                      |          |
+      |                             |   loadAs = stream              |                      |          |
+      |                             |<---------------------------------------------------------------------------|
+      |                             |   (HTTP response as stream;    |                      |
+      |                             |    not processed)              |                      |
+      |                             |                                |                      |
+      |<--HTTP Response-------------|                                |                      |
+      |   (no structured output)    |                                |                      |
+      |                             |                                |                      |
+      :  [ON ERROR — any step]      :                                :                      :
+      |                             |---pub.flow:getLastError------->|                      |
+      |                             |<--lastError record-------------|                      |
+      |                             |   EXIT FAILURE                 |                      |
+      |<--HTTP Error Response-------|                                |                      |
+      |   (%lastError/error%)       |                                |                      |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The complete nested flow structure of `KS.SAP:receiveKSSlaveMessageService` is represented below as an indented ASCII tree. Each node is annotated with its type, label/service name, and exit condition where applicable.
+
+```
+FLOW [VERSION=3.1, CLEANUP=true]
+│
+└── SEQUENCE [EXIT-ON="SUCCESS"]  ← "Main"
+    │
+    ├── SEQUENCE [EXIT-ON="FAILURE"]  ← "Try"
+    │   │
+    │   ├── INVOKE [SERVICE="pub.string:isNumber"]
+    │   │   ├── MAP INPUT
+    │   │   │   └── MAPCOPY: ShowItemMaster/ItemMaster/itemId → /inString
+    │   │   └── MAP OUTPUT
+    │   │       └── MAPDELETE: /inString
+    │   │           (captures: isNumber in pipeline)
+    │   │
+    │   ├── BRANCH [SWITCH="/isNumber"]
+    │   │   │
+    │   │   ├── INVOKE [NAME="true", SERVICE="pub.math:addInts"]
+    │   │   │   ├── MAP INPUT
+    │   │   │   │   ├── MAPCOPY: ShowItemMaster/ItemMaster/itemId → /num1
+    │   │   │   │   └── MAPSET: /num2 = "5"
+    │   │   │   └── MAP OUTPUT
+    │   │   │       ├── MAPCOPY: /value → ShowItemMaster/ItemMaster/itemId
+    │   │   │       ├── MAPDELETE: /num1
+    │   │   │       ├── MAPDELETE: /num2
+    │   │   │       └── MAPDELETE: /value
+    │   │   │
+    │   │   └── SEQUENCE [NAME="$default", EXIT-ON="FAILURE"]
+    │   │       │
+    │   │       └── INVOKE [SERVICE="pub.string:messageFormat"]
+    │   │           ├── MAP INPUT
+    │   │           │   ├── MAPCOPY: ShowItemMaster/ItemMaster/customerItemId → /argumentList[0]
+    │   │           │   ├── MAPCOPY: ShowItemMaster/ItemMaster/manufacturerItemId → /argumentList[1]
+    │   │           │   └── MAPCOPY: ShowItemMaster/ItemMaster/bServiceIndicator → /argumentList[3]
+    │   │           └── MAP OUTPUT
+    │   │               ├── MAPCOPY: /value → /formatMessage
+    │   │               ├── MAPDELETE: /argumentList
+    │   │               ├── MAPDELETE: /isNumber
+    │   │               └── MAPDELETE: /value
+    │   │
+    │   ├── INVOKE [SERVICE="pub.date:getCurrentDateString"]
+    │   │   ├── MAP INPUT
+    │   │   │   └── MAPSET: /pattern = "ddMMYYY'T'hh:mm:SS"
+    │   │   └── MAP OUTPUT
+    │   │       ├── MAPDELETE: /value
+    │   │       ├── MAPDELETE: /pattern
+    │   │       └── MAPCOPY: /value → /currentDate_StartTime
+    │   │
+    │   ├── INVOKE [SERVICE="pub.flow:debugLog"]
+    │   │   ├── MAP INPUT
+    │   │   │   └── MAPSET (VARIABLES=true): /message =
+    │   │   │       "** Sub service is triggered on : %currentDate_StartTime%***"
+    │   │   └── MAP OUTPUT
+    │   │       ├── MAPDELETE: /currentDate_StartTime
+    │   │       └── MAPDELETE: /message
+    │   │
+    │   └── INVOKE [SERVICE="pub.client:http"]
+    │       └── MAP INPUT
+    │           ├── MAPCOPY: ShowItemMaster/ItemMaster/KnownProviders[]/Provider/
+    │           │            Addresses[]/attentionOfName → /url
+    │           ├── MAPSET: /method = "post"
+    │           └── MAPSET: /loadAs = "stream"
+    │           (no OUTPUT MAP defined for pub.client:http)
+    │
+    └── SEQUENCE [EXIT-ON="DONE"]  ← "Catch"
+        │
+        ├── INVOKE [SERVICE="pub.flow:getLastError"]
+        │   └── MAP OUTPUT  (empty — lastError captured in pipeline)
+        │
+        └── EXIT [FROM="$flow", SIGNAL="FAILURE",
+                  FAILURE-MESSAGE="%lastError/error%"]
+```
+
+---
+
+*— End of Design Document —*

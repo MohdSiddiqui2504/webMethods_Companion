@@ -1,0 +1,15 @@
+{
+  "Demo_Emp.service:processD365Invoice::Demo_Emp.service:processEmployeeDetails": "INT_00001",
+  "Demo_PurchaseOrder.services:processPurchaseABBOrder::Demo_Emp.service:processEmployeeDetails": "INT_00002",
+  "Demo_PurchaseOrder.services:processPurchaseOrder::Demo_Emp.service:processEmployeeDetails": "INT_00003",
+  "KS.ERP:getAndPublishItemMasterById::KS.ERP.services:receiveKsErpItemMasterMessaging": "INT_00004",
+  "KS.ERP:getAndPublishItemMasterById::KS.SAP:receiveKSSlaveMessageService": "INT_00005",
+  "ManExternalProcessingConsumer.service:_post::ManExternalProcessingConsumer.service:_post": "INT_00006",
+  "ManExternalPhotoProcessingProvider.service:addManheimPhotos::ManExternalPhotoProcessingProvider.service:addManheimPhotos": "INT_00007",
+  "ManPhotoManagementSystem.service.Barcode:_get::ManPhotoManagementSystem.service.Barcode:_get": "INT_00008",
+  "ManPhotoManagementSystem.service.PhotoNotify:_get::ManPhotoManagementSystem.process:processNotifyToSap": "INT_00009",
+  "ManPhotoManagementSystem.service.FetchURL:_post::ManPhotoManagementSystem.service.FetchURL:_post": "INT_00010",
+  "ManRegCustRealTimeProvider.service:registerCustomer::ManRegCustRealTimeProvider.service:registerCustomer": "INT_00011",
+  "ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification::ManRegCustRealTimeSAPConsumer.service:getEquifaxVerification": "INT_00012",
+  "manSapWebPlatformProvider.service:dataLoad::manSapWebPlatformProvider.service:dataLoad": "INT_00013"
+}

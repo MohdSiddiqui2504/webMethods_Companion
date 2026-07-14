@@ -1,0 +1,470 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManExternalProcessingConsumer.service:_post`
+**Type:** webMethods Integration Server — Request-Response
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00006 |
+| Source Package | ManExternalPhotoProcessingConsumer |
+| Source Service | _post |
+| Source System | External Photo System |
+| FQN (Top-Level Service) | ManExternalProcessingConsumer.service:_post |
+| Protocol(s) | HTTP REST (inbound POST) |
+| Integration Pattern | Request-Response |
+| Pattern Description | Synchronous call — caller sends a request and waits for a structured response. |
+| HTTP Methods | POST |
+| Internal Call Chain | _post → processPhoto → sendDataToPhotoManage |
+| End-to-End Flow Description | SOURCE (ManExternalPhotoProcessingConsumer): The '_post' service is the top-level entry point. Sends request to HTTP/REST endpoint. INTERNAL CHAIN: _post → processPhoto → sendDataToPhotoManage. TARGET SYSTEM: Internal / IS Pipeline |
+| Target / End Service | ManExternalProcessingConsumer.service:_post |
+| Target System | Internal / IS Pipeline |
+| Target Endpoint | *(not specified)* |
+| Dependent Package(s) | ManExternalPhotoProcessingConsumer |
+| Audit Level | *(not specified in register; set to `off` per node.ndf)* |
+| Retry Max | *(not specified in register; set to `0` per node.ndf)* |
+| Circuit Breaker | *(not specified)* |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration provides an inbound HTTP REST endpoint that accepts external photo processing requests from the **External Photo System**. When a POST request arrives at the `_post` service, it receives a structured document payload (`externalPhoto`) containing photo-related metadata — including material number, barcode, source URL, application identifier, sequence, and purpose items.
+
+The integration's business purpose is to act as a consumer-side gateway: it accepts photo data submitted by an external system, processes that data through an internal pipeline (`processPhoto`), and ultimately forwards the prepared request to a downstream photo management system via `sendDataToPhotoManage`. This enables the organisation to ingest external photo metadata events synchronously, validate and transform the payload as needed, and deliver it to an internal photo management target in a structured and consistent manner.
+
+The end-to-end flow is entirely synchronous: the external caller submits a POST request and waits for a structured response before continuing. The service is stateless, carries no caching, and is configured with audit logging disabled except on error conditions.
+
+## 1.2 Service Description from Source
+
+> *(No developer comment text was found in the `node.ndf` comment field for this service. The `node_comment` element is empty.)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Inbound HTTP POST received** — An external system POSTs a request body to the `ManExternalProcessingConsumer.service:_post` endpoint on the webMethods Integration Server.
+2. **Pipeline populated with `externalPhoto` document** — The IS HTTP listener deserialises the request body and populates the pipeline with a document conforming to `ManExternalPhotoProcessingTrigger.doc:externalPhoto`.
+3. **`_post` invokes `processPhoto`** — The top-level flow service calls `ManExternalProcessingConsumer.service:processPhoto`, passing the current pipeline contents (including the `externalPhoto` document) for processing.
+4. **`processPhoto` performs internal processing** — The `processPhoto` service applies business logic, data transformation, or validation to the photo payload and prepares a downstream request structure (expected to use the `photoManagementRequest` document type).
+5. **`processPhoto` invokes `sendDataToPhotoManage`** — As part of its internal chain, `processPhoto` calls `ManExternalProcessingConsumer.service:sendDataToPhotoManage` to deliver the processed data to the photo management target system.
+6. **`sendDataToPhotoManage` delivers data** — This terminal service in the chain sends the prepared payload to the Internal / IS Pipeline target, completing the integration transaction.
+7. **Response returned to caller** — The pipeline result (if any response fields are produced) is returned synchronously to the originating external system as an HTTP response.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Document (recref) | A document reference (`rec_ref`) conforming to the `externalPhoto` document type defined in the `ManExternalPhotoProcessingTrigger.doc` namespace. Contains all photo metadata submitted by the external system. Nillable; not marked public. |
+
+> **Note:** The input signature references a document type by reference (`field_type = recref`), meaning the structure is governed by the `ManExternalPhotoProcessingTrigger.doc:externalPhoto` document definition. The record is closed (`rec_closed = true`), indicating the pipeline will only accept fields defined within that document type.
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| *(None defined)* | — | The `sig_out` record contains no defined fields. The service produces no explicitly declared output parameters in its signature. Response behaviour is determined by pipeline state at the point of return. |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (`svc_type = flow`, `svc_subtype = default`) |
+| Signature Type | `java 3.5` |
+| Stateless | `yes` |
+| Audit Level | `off` |
+| Audit on Error | `true` |
+| Audit on Start Execution | `false` |
+| Audit on Stop Execution | `false` |
+| Retry Max | `0` |
+| Retry Interval | `0` ms |
+| Circuit Breaker | Not configured |
+| HTTP Methods | POST |
+| Caching | `no` |
+| Prefetch | `no` |
+| Cache TTL | `15` (seconds; unused as caching is disabled) |
+| Pipeline Cleanup | `CLEANUP="true"` (defined in flow.xml) |
+| Input Validation | `none` (`svc_in_validator_options = none`) |
+| Output Validation | `none` (`svc_out_validator_options = none`) |
+| System Service | `no` |
+| Public | `false` |
+| Invocation URL Alias | *(empty — not set)* |
+| iContext Policy | `$null` |
+| Check Internal ACLs | `no` |
+| Pipeline Option | `2` |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `_post` flow is intentionally minimal in structure. It consists of a single top-level `FLOW` container (version 3.0) with `CLEANUP="true"` enabled, meaning that upon completion the IS runtime will clean the pipeline of any variables not declared in the service's output signature. There are no explicit `SEQUENCE`, `BRANCH`, `LOOP`, `TRY/CATCH`, or `EXIT` blocks defined at this level. The entire orchestration responsibility is delegated immediately to the `processPhoto` sub-service via a single `INVOKE` step. No MAP steps, variable transformations, or conditional logic are implemented within `_post` itself.
+
+---
+
+### 3.1 Step 1 — INVOKE `ManExternalProcessingConsumer.service:processPhoto`
+
+- **Type:** `INVOKE`
+- **Service Called:** `ManExternalProcessingConsumer.service:processPhoto`
+- **Location in flow.xml:** First (and only) node in the FLOW.
+- **Input Mapping:** No explicit input mapping (`VALIDATE-IN="$none"`) — the entire current pipeline is passed as-is to `processPhoto`. This means the `externalPhoto` document present in the pipeline (populated from the inbound HTTP POST body) is available to `processPhoto` without any field-level remapping at this layer.
+- **Output Capture:** No explicit output mapping (`VALIDATE-OUT="$none"`) — any variables placed into the pipeline by `processPhoto` remain available in the `_post` pipeline after the invocation returns.
+- **Validation:** Both input and output validation are set to `$none`, meaning no document validation is enforced at the `_post` → `processPhoto` invocation boundary.
+- **Business Logic:** None at this step. The `_post` service acts purely as a pass-through dispatcher, forwarding all pipeline state to `processPhoto`.
+- **Error Handling:** No explicit `TRY/CATCH` wrapping this invocation. Any uncaught exception propagated from `processPhoto` or its descendants will surface as an unhandled fault and be returned to the HTTP caller as an error response.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| INVOKE target | `ManExternalProcessingConsumer.service:processPhoto` | Resides in same package |
+| VALIDATE-IN | `$none` | No input document validation at boundary |
+| VALIDATE-OUT | `$none` | No output document validation at boundary |
+| TIMEOUT | *(empty)* | No explicit timeout configured |
+| COMMENT | *(empty)* | No developer comment on this step |
+| Wrapping construct | None | No TRY, SEQUENCE, or BRANCH |
+
+---
+
+# 4. Data Models
+
+## 4.1 `ManExternalPhotoProcessingTrigger.doc:externalPhoto`
+
+This document type is the primary inbound payload structure. It is referenced in the `_post` service signature as a `recref` (record reference), meaning it is defined externally in the `ManExternalPhotoProcessingTrigger.doc` namespace and its full field definition must be consulted from that namespace's node definition. The record is closed (`rec_closed = true`), restricting pipeline input to declared fields only. Based on the register metadata and the `photoManagementRequest` document (which represents the downstream target structure), the following is the observable field set associated with external photo ingestion:
+
+> **Note:** The `externalPhoto` document type's full field definition resides in `ManExternalPhotoProcessingTrigger.doc:externalPhoto`, which was not included in the provided source files. The fields listed below are inferred from the `photoManagementRequest` document type, which represents the downstream equivalent structure. Direct field mapping between `externalPhoto` and `photoManagementRequest` is implemented within `processPhoto` (not visible at this layer).
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| *(Structure defined in `ManExternalPhotoProcessingTrigger.doc:externalPhoto` — full definition not provided in source files)* | — | — | Referenced via `rec_ref`; closed record |
+
+---
+
+## 4.2 `ManExternalProcessingConsumer.doc:photoManagementRequest`
+
+This document type represents the structured request payload used when forwarding photo data to the downstream photo management system. It is defined in the `ManExternalPhotoProcessingConsumer` package under the `ManExternalProcessingConsumer.doc` namespace. It is a closed, non-public document with six fields.
+
+| Field Name | Type | Java Type | Dim | Description |
+|---|---|---|---|---|
+| `MaterialNumber` | `string` | `java.lang.String` | Scalar (0) | The material number associated with the photo asset. User-editable; nillable. |
+| `AppId` | `string` | `java.lang.String` | Scalar (0) | The application identifier indicating the originating application submitting the photo request. User-editable; nillable. |
+| `Barcode` | `string` | `java.lang.String` | Scalar (0) | The barcode value linked to the physical or digital asset the photo represents. User-editable; nillable. |
+| `Sequence` | `object` | `java.lang.Long` | Scalar (0) | A numeric sequence value (Long) indicating the ordering or version of the photo. Not user-editable directly; nillable. |
+| `SourceUrl` | `string` | `java.lang.String` | Scalar (0) | The URL pointing to the source location of the photo asset to be processed. User-editable; nillable. |
+| `PurposeItems` | `string` | `java.lang.String[]` | Array (1) | A list (array) of string values representing the intended purposes or usage categories of the photo (e.g., marketing, catalogue). Not user-editable directly; nillable. SOAP array encoding is not used. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `ManExternalProcessingConsumer.service:processPhoto`
+
+**Package:** `ManExternalPhotoProcessingConsumer`
+**Service Type:** Flow service (inferred from call chain context and package conventions; full node.ndf not provided).
+**Role in Chain:** Intermediate orchestrator — receives the `externalPhoto` pipeline from `_post`, applies processing logic, and invokes `sendDataToPhotoManage`.
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Document (recref) | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` |
+| Output | *(Not explicitly defined in provided sources)* | — | — |
+
+> **Note:** The full `node.ndf` for `processPhoto` was not included in the provided source files. The input signature is inferred from the pipeline passed by `_post` and the internal call chain. The output signature is not determinable from the available metadata.
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the pipeline from `_post`, which contains the `externalPhoto` document populated from the inbound HTTP POST payload.
+- Expected to perform data transformation: mapping fields from the `externalPhoto` document structure to the `photoManagementRequest` document structure (`MaterialNumber`, `AppId`, `Barcode`, `Sequence`, `SourceUrl`, `PurposeItems`).
+- May apply business validation rules to the incoming photo metadata (e.g., checking for required fields such as `MaterialNumber` or `SourceUrl`).
+- Constructs or populates the `ManExternalProcessingConsumer.doc:photoManagementRequest` document for downstream consumption.
+- Invokes `ManExternalProcessingConsumer.service:sendDataToPhotoManage` as the final step, passing the prepared request document.
+- Full internal flow structure (SEQUENCE/BRANCH/MAP/INVOKE nodes) is not available from the provided source files; the above is inferred from the declared call chain and document model.
+
+---
+
+## 5.2 `ManExternalProcessingConsumer.service:sendDataToPhotoManage`
+
+**Package:** `ManExternalPhotoProcessingConsumer`
+**Service Type:** Flow service (inferred; full node.ndf not provided).
+**Role in Chain:** Terminal service — receives the prepared `photoManagementRequest` and delivers it to the internal/IS pipeline photo management target.
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `ManExternalProcessingConsumer.doc:photoManagementRequest` | Document | `ManExternalProcessingConsumer.doc:photoManagementRequest` |
+| Output | *(Not explicitly defined in provided sources)* | — | — |
+
+> **Note:** The full `node.ndf` for `sendDataToPhotoManage` was not included in the provided source files. The input is inferred from the document model and call chain; output signature is not determinable.
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Acts as the terminal delivery service in the integration chain.
+- Receives the `photoManagementRequest` document (with fields: `MaterialNumber`, `AppId`, `Barcode`, `Sequence`, `SourceUrl`, `PurposeItems`) from `processPhoto`.
+- Expected to submit the photo management request payload to the internal IS pipeline or downstream photo management system.
+- May perform HTTP outbound calls, invoke internal IS services, or write to a target system depending on platform configuration (full implementation details not available from provided source files).
+- As the target endpoint is listed as blank in the register, the specific delivery mechanism (direct IS service call, HTTP client, messaging) cannot be confirmed without additional source artefacts.
+- Any response from the target system would be captured into the pipeline and propagated back up the call chain to `_post`.
+
+---
+
+# 6. Built-in System Services Used
+
+Based on the provided source files (`flow.xml` and `node.ndf` for `_post`), no `pub.*` or `wm.*` built-in system services are directly invoked within the `_post` flow. The single invocation is to a custom service (`processPhoto`). The table below reflects the observable scope of the provided artefacts.
+
+| Service | Description |
+|---|---|
+| *(None identified in `_post` flow.xml)* | The `_post` flow contains a single INVOKE to a custom service. No `pub.*` or `wm.*` built-in services are called at this level. |
+
+> **Note:** Built-in services may be invoked within `processPhoto` or `sendDataToPhotoManage`, but those services' `flow.xml` files were not included in the provided source material and therefore cannot be catalogued here. Common candidates in photo processing chains (e.g., `pub.string.*`, `pub.list.*`, `pub.flow:debugLog`, `pub.http.*`) should be verified by inspecting those service definitions directly.
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Document (IData / recref) | **Created** — populated by the IS HTTP listener when the inbound POST body is deserialised against the `_post` input signature | Before Step 3.1 (pre-flow, HTTP dispatch layer) |
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Document (IData / recref) | **Read** — available in pipeline when `_post` invokes `processPhoto` (no explicit mapping; full pipeline passed) | Step 3.1: INVOKE `processPhoto` |
+| `ManExternalProcessingConsumer.doc:photoManagementRequest` | Document (IData) | **Created** — expected to be constructed within `processPhoto` via field mapping from `externalPhoto` | Within `processPhoto` (internal; not visible at `_post` level) |
+| `ManExternalProcessingConsumer.doc:photoManagementRequest` | Document (IData) | **Read** — consumed by `sendDataToPhotoManage` as its input payload | Within `sendDataToPhotoManage` (internal; not visible at `_post` level) |
+| *(Any response variables)* | Variable (type unknown) | **Created** — any output variables placed in the pipeline by `sendDataToPhotoManage` propagated back to `processPhoto` and then to `_post` | Post Step 3.1 return |
+| *(All pipeline variables not in `sig_out`)* | Various | **Deleted** — pipeline cleaned on service completion due to `CLEANUP="true"` | On `_post` flow completion |
+
+> **Note:** Because `VALIDATE-IN="$none"` and `VALIDATE-OUT="$none"` are set on the `processPhoto` invocation, no pipeline stripping occurs at the invocation boundary — the full pipeline context is preserved across the call.
+
+---
+
+# 8. Error Handling Strategy
+
+The `_post` flow contains no explicit error handling constructs (no `TRY/CATCH` blocks, no `EXIT` with failure conditions, and no explicit fault mapping). Error handling behaviour is therefore governed by IS platform defaults and the audit-on-error configuration.
+
+## 8.1 Unhandled Service Exception (Default Platform Behaviour)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any uncaught Java exception or IS service fault thrown within `processPhoto` or `sendDataToPhotoManage` propagates upward through the call stack to `_post`. |
+| Action | The IS runtime catches the unhandled exception at the top-level service boundary and generates a service fault response. |
+| Service Called | No explicit fault-handling service configured. Platform default fault handler applies. |
+| Result / Outcome | The HTTP caller receives an HTTP error response (typically `500 Internal Server Error`) with an IS fault envelope containing the exception message and stack details. |
+
+## 8.2 Audit on Error
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service execution that results in an error condition at the `_post` level. |
+| Action | IS audit subsystem records the error event. Configured via `auditsettings/onError = true` in `node.ndf`. |
+| Service Called | IS internal audit service (platform built-in). |
+| Result / Outcome | An audit record is written to the IS audit log for the failed execution instance, including pipeline state at the point of error (subject to `auditoption = 0` — minimal document data captured). |
+
+## 8.3 No Input/Output Validation
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any inbound POST payload that does not conform to the `externalPhoto` document structure. |
+| Action | No validation is enforced (`svc_in_validator_options = none`; `svc_out_validator_options = none`). |
+| Service Called | N/A — validation is suppressed. |
+| Result / Outcome | Malformed or missing fields in the inbound payload will not be rejected at the `_post` boundary. Downstream services (`processPhoto`, `sendDataToPhotoManage`) are responsible for handling incomplete or unexpected data. This represents a potential data quality risk. |
+
+## 8.4 No Retry Mechanism
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Transient failures during `processPhoto` or `sendDataToPhotoManage` execution. |
+| Action | No retry is configured (`retry_max = 0`, `retry_interval = 0`). |
+| Service Called | N/A. |
+| Result / Outcome | Any transient failure will result in an immediate error response to the caller with no automatic retry. The external caller is responsible for implementing its own retry strategy if required. |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 Package Deployment
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `ManExternalPhotoProcessingConsumer` | Must be deployed and enabled on the target IS instance. |
+| Package Dependencies | None declared beyond own package | Verify no additional dependent packages are required by `processPhoto` or `sendDataToPhotoManage`. |
+| IS Version Compatibility | webMethods IS supporting Flow version 3.0 and Java signature type 3.5 | Verify target IS version supports these artefact versions. |
+
+## 9.2 HTTP REST Endpoint Configuration
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| HTTP Method | POST | Only POST is supported per integration register. |
+| Endpoint Path | Derived from IS REST descriptor for `ManExternalProcessingConsumer.service:_post` | Confirm REST API descriptor or URL alias configuration on target IS instance. |
+| Invocation URL Alias | Not set (`svcInvkURLAlias` is empty) | A URL alias may need to be configured for external accessibility. |
+| Content-Type | `application/json` or `application/xml` (confirm with `externalPhoto` document type binding) | Inbound payload must be deserialisable to the `externalPhoto` document structure. |
+| Authentication | Not specified in provided source files | Confirm ACL configuration; `check_internal_acls = no` but external ACL/auth mechanism must be defined. |
+
+## 9.3 Document Type Reference
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Must be resolvable on target IS instance | This document type is defined in the `ManExternalPhotoProcessingTrigger.doc` namespace; ensure the containing package is deployed. |
+| `ManExternalProcessingConsumer.doc:photoManagementRequest` | Must be resolvable on target IS instance | Defined in `ManExternalPhotoProcessingConsumer` package. |
+
+## 9.4 Target System Endpoint for `sendDataToPhotoManage`
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Target Endpoint URL | Not specified in provided source files | Must be configured within `sendDataToPhotoManage` or its configuration artefacts (e.g., extended settings, JNDI, connection alias). |
+| Connection Alias | Not specified | Inspect `sendDataToPhotoManage` node.ndf for connection alias references. |
+| Credentials | Not specified | Inspect `sendDataToPhotoManage` for authentication configuration. |
+
+### Expected Inbound Payload Format (JSON example — based on `photoManagementRequest` field model)
+
+```json
+{
+  "externalPhoto": {
+    "MaterialNumber": "MAT-001234",
+    "AppId": "EXT_PHOTO_SYS_01",
+    "Barcode": "BC-9876543210",
+    "Sequence": 1,
+    "SourceUrl": "https://external-photo-system.example.com/images/MAT-001234.jpg",
+    "PurposeItems": [
+      "CATALOGUE",
+      "MARKETING",
+      "THUMBNAIL"
+    ]
+  }
+}
+```
+
+> **Note:** The exact inbound serialisation format (JSON vs XML, field naming conventions, and document wrapper structure) must be confirmed against the `ManExternalPhotoProcessingTrigger.doc:externalPhoto` document definition and the HTTP content type negotiation configured on the IS REST layer.
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create an inbound HTTP POST endpoint** that accepts requests conforming to the `externalPhoto` payload structure (fields: `MaterialNumber`, `AppId`, `Barcode`, `Sequence`, `SourceUrl`, `PurposeItems`).
+2. **Deserialise the inbound POST body** into an internal data model equivalent to `ManExternalPhotoProcessingTrigger.doc:externalPhoto`.
+3. **Implement the `processPhoto` logic layer** — receive the `externalPhoto` payload and apply any required data transformation, field mapping, or business validation to produce a `photoManagementRequest` structure.
+4. **Map fields** from the `externalPhoto` input structure to the `photoManagementRequest` output structure: `MaterialNumber` → `MaterialNumber`, `AppId` → `AppId`, `Barcode` → `Barcode`, `Sequence` → `Sequence` (Long), `SourceUrl` → `SourceUrl`, `PurposeItems` → `PurposeItems` (array). Confirm if additional transformation is applied within `processPhoto` by inspecting that service's flow.xml.
+5. **Implement the `sendDataToPhotoManage` delivery logic** — take the constructed `photoManagementRequest` and submit it to the target photo management system via the appropriate protocol (HTTP, messaging, or direct IS service call — confirm from `sendDataToPhotoManage` source).
+6. **Configure pipeline passthrough** — ensure no unnecessary pipeline variable stripping occurs between the entry point and downstream services (matching current `VALIDATE-IN="$none"` / `VALIDATE-OUT="$none"` behaviour).
+7. **Implement pipeline cleanup** on service completion to avoid memory leaks — equivalent to `CLEANUP="true"` in the current flow.
+8. **Set the service as stateless** — no session state should be maintained between invocations.
+9. **Implement error propagation** — uncaught exceptions should surface as structured error responses to the HTTP caller.
+10. **Implement audit-on-error logging** — capture and log error events including pipeline context when execution fails.
+11. **Suppress input/output schema validation** at the entry point (matching current `none` validation settings), unless the migration project explicitly requires validation to be added as an enhancement.
+12. **Configure ACL / authentication** on the inbound endpoint — current source files do not specify this; confirm with the security architecture team for the target platform.
+
+## 10.2 Key Business Rules
+
+- **Stateless processing:** Each inbound POST request must be processed independently with no reliance on shared session or state from prior invocations.
+- **No retry on failure:** Failed requests are not retried automatically; the external caller bears responsibility for retry logic.
+- **Closed input document:** Only fields declared in `externalPhoto` are accepted; additional fields should be discarded or rejected depending on target platform conventions.
+- **`Sequence` is a Long (64-bit integer):** The sequence field must be handled as a `java.lang.Long` — not an integer or string — to prevent precision loss for large sequence values.
+- **`PurposeItems` is a multi-value (array) field:** The `PurposeItems` field carries zero or more string values; the target platform must support array/list semantics for this field.
+- **No output schema enforced:** The service declares no output parameters; response payload (if any) is determined by whatever the downstream chain places in the pipeline at completion.
+- **Pipeline cleanup on exit:** All non-output pipeline variables are discarded at `_post` completion (`CLEANUP="true"`).
+- **Audit only on error:** Normal successful executions do not generate audit records; only error conditions trigger audit logging.
+- **No explicit field validation at entry point:** Null or missing fields in the inbound payload will not cause a pre-processing rejection at the `_post` layer; downstream services must handle incomplete data gracefully.
+- **Single synchronous call chain:** The entire `_post` → `processPhoto` → `sendDataToPhotoManage` chain is synchronous; no asynchronous handoff or fire-and-forget is present at the `_post` level.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `ManExternalProcessingConsumer.service:_post` | `ManExternalPhotoProcessingConsumer` | Top-level flow service; inbound HTTP REST entry point |
+| `ManExternalProcessingConsumer.service:processPhoto` | `ManExternalPhotoProcessingConsumer` | Intermediate flow service; processing and transformation layer |
+| `ManExternalProcessingConsumer.service:sendDataToPhotoManage` | `ManExternalPhotoProcessingConsumer` | Terminal flow service; downstream delivery service |
+| `ManExternalProcessingConsumer.doc:photoManagementRequest` | `ManExternalPhotoProcessingConsumer` | Document type; downstream request structure |
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | `ManExternalPhotoProcessingTrigger.doc` (namespace) | Document type (recref); inbound payload structure — full package location requires verification |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete synchronous message flow for this integration, from the external system initiating the HTTP POST through to final delivery and response return. The flow is strictly linear with no branching, parallel, or asynchronous segments observable at the `_post` level.
+
+```
+External Photo System          _post                   processPhoto            sendDataToPhotoManage       Internal / IS Pipeline
+        |                        |                           |                           |                           |
+        |  HTTP POST             |                           |                           |                           |
+        |  (externalPhoto JSON)  |                           |                           |                           |
+        |----------------------->|                           |                           |                           |
+        |                        |                           |                           |                           |
+        |                        | IS HTTP Listener          |                           |                           |
+        |                        | deserialises body to      |                           |                           |
+        |                        | externalPhoto document    |                           |                           |
+        |                        | in pipeline               |                           |                           |
+        |                        |                           |                           |                           |
+        |                        | INVOKE processPhoto       |                           |                           |
+        |                        | (full pipeline passed)    |                           |                           |
+        |                        |-------------------------->|                           |                           |
+        |                        |                           |                           |                           |
+        |                        |                           | [Map externalPhoto        |                           |
+        |                        |                           |  fields to                |                           |
+        |                        |                           |  photoManagementRequest]  |                           |
+        |                        |                           |                           |                           |
+        |                        |                           | [Apply business logic /   |                           |
+        |                        |                           |  validation]              |                           |
+        |                        |                           |                           |                           |
+        |                        |                           | INVOKE sendDataToPhoto    |                           |
+        |                        |                           | Manage (photoMgmtRequest) |                           |
+        |                        |                           |-------------------------->|                           |
+        |                        |                           |                           |                           |
+        |                        |                           |                           | Deliver photoMgmt         |
+        |                        |                           |                           | Request payload to        |
+        |                        |                           |                           | Internal / IS Pipeline    |
+        |                        |                           |                           |-------------------------->|
+        |                        |                           |                           |                           |
+        |                        |                           |                           |<--------------------------|
+        |                        |                           |                           | (response / confirmation) |
+        |                        |                           |<--------------------------|                           |
+        |                        |                           | (response propagated)     |                           |
+        |                        |<--------------------------|                           |                           |
+        |                        | (pipeline cleaned up)     |                           |                           |
+        |<-----------------------|                           |                           |                           |
+        | HTTP Response          |                           |                           |                           |
+        | (200 OK / error)       |                           |                           |                           |
+        |                        |                           |                           |                           |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following ASCII tree represents the complete nested flow control structure of the `_post` service as derived from the provided `flow.xml`. The structure is minimal — a single FLOW container with one INVOKE node and no additional nesting constructs.
+
+```
+FLOW [ManExternalProcessingConsumer.service:_post]
+│   VERSION    : 3.0
+│   CLEANUP    : true
+│   COMMENT    : (empty)
+│
+└── INVOKE [ManExternalProcessingConsumer.service:processPhoto]
+        VALIDATE-IN  : $none
+        VALIDATE-OUT : $none
+        TIMEOUT      : (not set)
+        COMMENT      : (empty)
+        │
+        └── [Internal to processPhoto — flow.xml not provided]
+                │
+                └── INVOKE [ManExternalProcessingConsumer.service:sendDataToPhotoManage]
+                        │
+                        └── [Internal to sendDataToPhotoManage — flow.xml not provided]
+                                │
+                                └── [Delivers photoManagementRequest to Internal / IS Pipeline target]
+
+Notes:
+  - No SEQUENCE blocks present in _post flow.
+  - No BRANCH / REPEAT / LOOP constructs present in _post flow.
+  - No MAP steps present in _post flow.
+  - No EXIT conditions defined in _post flow.
+  - No TRY / CATCH blocks present in _post flow.
+  - Pipeline CLEANUP occurs automatically on flow exit (CLEANUP="true").
+  - Audit triggered on error only (auditsettings/onError=true).
+```
+
+---
+
+*— End of Design Document —*

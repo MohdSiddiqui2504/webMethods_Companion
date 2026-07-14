@@ -1,0 +1,824 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `Demo_Emp.service:processD365Invoice`
+**Type:** webMethods Integration Server — Publish-Subscribe
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00001 |
+| Source Package | Demo_Emp |
+| Source Service | processD365Invoice |
+| Source System | SAP |
+| FQN (Top-Level Service) | Demo_Emp.service:processD365Invoice |
+| Protocol(s) | HTTP REST (inbound: DELETE / GET / PATCH / POST / PUT); JMS (outbound to MS Dynamics) |
+| Integration Pattern | Publish-Subscribe |
+| Pattern Description | Publishes or subscribes to messages via a messaging broker (JMS/WMQ) |
+| HTTP Methods | DELETE, GET, PATCH, POST, PUT |
+| Internal Call Chain | processD365Invoice → mapPurchaseOrder |
+| End-to-End Flow Description | SOURCE (Demo_Emp): The 'processD365Invoice' service is the top-level entry point. This Service receives data from SAP and sends to D365. Sends request to HTTP/REST endpoint. INTERNAL CHAIN: processD365Invoice → mapPurchaseOrder. TARGET SYSTEM: MS Dynamics |
+| Target / End Service | Demo_Emp.service:processD365Invoice |
+| Target System | MS Dynamics |
+| Target Endpoint | MS Dynamics |
+| Dependent Package(s) | Demo_Emp, Demo_PurchaseOrder |
+| Audit Level | *(not configured — off)* |
+| Retry Max | *(not configured — 0)* |
+| Circuit Breaker | *(not configured — disabled)* |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+The `processD365Invoice` service is the primary integration entry point for routing Purchase Order data from SAP into Microsoft Dynamics 365 (D365). It acts as the orchestrating flow service that:
+
+1. Accepts inbound Purchase Order data (via HTTP REST from SAP) packaged as a `purchaseOrder_In` document.
+2. Performs document initialisation, decoding, and validation operations on the inbound payload.
+3. Compares specific fields of the Purchase Order (`deliveryAddress` vs `notes`) to determine conditional branching logic.
+4. Invokes an internal mapping service (`Demo_PurchaseOrder.utils:mapPurchaseOrder`) to transform the inbound purchase order into its outbound representation.
+5. Publishes the processed message outbound to Microsoft Dynamics 365 via JMS, targeting a topic named `EmpOrder` using the `DEFAULT_IS_JMS_CONNECTION` connection alias.
+
+The end-to-end pattern is Publish-Subscribe: the service publishes a JMS TextMessage to the `EmpOrder` topic, which is consumed by a downstream JMS trigger (`Demo_PurchaseOrder.triggers:subPOOrder`) that routes messages to `Demo_Emp.service:processEmployeeDetails`.
+
+Error handling is managed by a surrounding try/catch block structure: on any failure within the Try Block sequence, the catch block retrieves the last error via `pub.flow:getLastError` and re-raises it as a flow failure with the error message propagated through the `%lastError/error%` substitution variable.
+
+## 1.2 Service Description from Source
+
+> *"This Service receive data from SAP and send to D365"*
+
+*(Verbatim from `node_comment` field in `Demo_Emp/ns/Demo_Emp/service/processD365Invoice/node.ndf`)*
+
+## 1.3 High-Level Flow Summary
+
+1. **Outer SEQUENCE (EXIT-ON=SUCCESS)** — Main Block wrapper that encapsulates the entire flow.
+2. **Inner SEQUENCE (EXIT-ON=FAILURE)** — Try Block: all primary business logic executes within this block; failure causes the catch block to activate.
+3. **MAP — Initialise Document** — Creates and initialises pipeline variable `po_in` (typed as `Demo_PurchaseOrder.documents:purchaseOrder_In`) with empty string values for fields: `deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, `notes`.
+4. **INVOKE `pub.string:base64Decode`** — Decodes the `po_in/paymentTerms` field from Base64. The decoded byte array result (`value`) is captured on the pipeline.
+5. **INVOKE `pub.string:bytesToString`** — Converts the decoded byte array (`value`) to a string (`string`). Cleans up `bytes` and `value` from pipeline after use.
+6. **INVOKE `pub.string:compareStrings`** — Compares `po_in/deliveryAddress` (mapped to `inString1`) against `po_in/notes` (mapped to `inString2`). Captures result as `isEqual`. Cleans up `inString1`, `inString2`, and `string` from pipeline.
+7. **INVOKE `Demo_PurchaseOrder.utils:mapPurchaseOrder`** — Calls the internal Purchase Order mapping utility service to transform the inbound PO data.
+8. **BRANCH on `isEqual`** — Conditional branch switching on the value of `isEqual`:
+   - **Branch "True"** — INVOKE `pub.math:addInts` with hardcoded values `num1=12`, `num2=21`; captures result as `value`. Cleans up `num1` and `num2`.
+   - **Branch "$default"** — INVOKE `pub.math:max` (no mapped inputs), then INVOKE `pub.math:min` (no mapped inputs).
+9. **INVOKE `pub.jms:send`** — Publishes a JMS message to the `EmpOrder` TOPIC via connection alias `DEFAULT_IS_JMS_CONNECTION`. The JMS message body string is set to the hardcoded literal value `"Hello"`.
+10. **SEQUENCE (EXIT-ON=DONE)** — Catch Block: if any step in the Try Block fails, `pub.flow:getLastError` is called, and an `EXIT` step re-raises the failure with the message `%lastError/error%`.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `po_in` | Record (recref) — `Demo_PurchaseOrder.documents:purchaseOrder_In` | Inbound Purchase Order document from SAP. Contains `deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, and `notes` fields. |
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `po_out` | Record (recref) — `Demo_PurchaseOrder.documents:purchaseOrder_Out` | Outbound Purchase Order response document. Contains a nested `response` record with fields: `status`, `poNumber`, `acknowledgementID`, `processedDate`, `message`. |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow |
+| Service Subtype | Default |
+| Stateless | Yes |
+| Audit Level | Off (`audit_level: off`; `auditoption: 0`) |
+| Audit on Error | True (via `auditsettings/onError`) |
+| Audit on Start Execution | False |
+| Audit on Stop Execution | False |
+| Retry Max | 0 |
+| Retry Interval | 0 |
+| Circuit Breaker Enabled | False |
+| Circuit Breaker Failure Threshold | 5 (configured but disabled) |
+| Circuit Breaker Timeout Period | 60 seconds (configured but disabled) |
+| Circuit Breaker Reset Period | 300 seconds (configured but disabled) |
+| Max Concurrent Requests | 20 (limit not enabled) |
+| Caching | No |
+| Prefetch | No |
+| Pipeline Cleanup | True (`CLEANUP="true"`) |
+| Input Validation | None (`svc_in_validator_options: none`) |
+| Output Validation | None (`svc_out_validator_options: none`) |
+| HTTP Methods Allowed | DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, TRACE |
+| Check Internal ACLs | No |
+| System Service | No |
+| Is Public | False |
+
+---
+
+# 3. Detailed Flow Logic
+
+The flow is structured as a nested SEQUENCE block pattern implementing a classic try/catch idiom in webMethods IS. The outermost sequence (EXIT-ON=SUCCESS, labelled "Main Block") contains two child sequences: the first is the **Try Block** (EXIT-ON=FAILURE), which contains all primary business logic; the second is the **Catch Block** (EXIT-ON=DONE), which activates only if the Try Block exits with FAILURE. Within the Try Block, processing proceeds linearly through a document initialisation MAP, three built-in service invocations for decoding and comparison, one custom service invocation for mapping, a conditional BRANCH, and finally a JMS publish step.
+
+---
+
+### 3.1 Step 1 — MAP: Initialise Document (`po_in`)
+
+**Purpose:** Initialises the `po_in` pipeline variable as a typed record conforming to `Demo_PurchaseOrder.documents:purchaseOrder_In` with empty string defaults.
+
+**Service/Built-in:** MAP node with MAPSET setter (no service invocation).
+
+**Input Parameters Mapped:** None (source pipeline is empty at this point).
+
+**Output Variables Captured:**
+
+| Variable | Type | Value Set |
+|---|---|---|
+| `po_in` | recref → `Demo_PurchaseOrder.documents:purchaseOrder_In` | Initialised with empty strings |
+| `po_in/deliveryAddress` | String | `""` (empty) |
+| `po_in/paymentTerms` | String | `""` (empty) |
+| `po_in/requestedDeliveryDate` | String | `""` (empty) |
+| `po_in/notes` | String | `""` (empty) |
+
+**Business Logic / Conditions:** This step ensures that the `po_in` document structure exists in the pipeline before downstream steps attempt to read from it. It provides safe defaults, preventing null-reference exceptions if the caller does not supply all fields.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Map Mode | STANDALONE | Operates independently of any service call |
+| MAPSET OVERWRITE | true | Replaces any existing value |
+| Target Field | `/po_in` | Typed as recref to `Demo_PurchaseOrder.documents:purchaseOrder_In` |
+| Fields Initialised | deliveryAddress, paymentTerms, requestedDeliveryDate, notes | All set to empty string |
+
+---
+
+### 3.2 Step 2 — INVOKE: `pub.string:base64Decode`
+
+**Purpose:** Decodes the Base64-encoded `paymentTerms` field from the `po_in` document into a byte array.
+
+**Service Called:** `pub.string:base64Decode` (webMethods built-in)
+
+**Input Parameters Mapped (INPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `po_in/paymentTerms` | `string` | MAPCOPY from `/po_in/paymentTerms` to `/string` |
+| *(not mapped)* | `encoding` | Optional; not set — default encoding used |
+
+**Output Variables Captured (OUTPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `value` (byte array from decode output) | `value` | MAPCOPY from `/value` to `/value` on pipeline |
+
+**Business Logic / Conditions:** The `paymentTerms` field is expected to be Base64-encoded. The decoded byte array is placed into the pipeline variable `value` for the subsequent `bytesToString` conversion step.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Validate Input | $none | No validation enforced |
+| Validate Output | $none | No validation enforced |
+| Input field decoded | `po_in/paymentTerms` | String type |
+| Output captured | `value` | Object (byte[]) type |
+
+---
+
+### 3.3 Step 3 — INVOKE: `pub.string:bytesToString`
+
+**Purpose:** Converts the decoded byte array (`value`) into a human-readable string and stores it in the pipeline variable `string`. Cleans up intermediate variables `bytes` and `value` from the pipeline after conversion.
+
+**Service Called:** `pub.string:bytesToString` (webMethods built-in)
+
+**Input Parameters Mapped (INPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `value` | `bytes` | MAPCOPY from `/value` to `/bytes` |
+| *(not mapped)* | `encoding` | Optional; not set |
+| *(not mapped)* | `ignoreBOMChars` | Optional; not set |
+
+**Output Variables Captured (OUTPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `string` (from bytesToStringOutput) | `string` | MAPCOPY from `/string` to `/string` |
+
+**Pipeline Cleanup (OUTPUT MAP DELETE operations):**
+
+| Deleted Variable | Reason |
+|---|---|
+| `bytes` | Intermediate variable — no longer needed |
+| `value` | Intermediate variable — no longer needed |
+
+**Business Logic / Conditions:** Produces a clean decoded string representation of the `paymentTerms` value for use in later processing.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Validate Input | $none | No validation enforced |
+| Validate Output | $none | No validation enforced |
+| Input | `value` (byte array) | Mapped from prior step |
+| Output captured | `string` | Plain text decoded paymentTerms |
+| Cleanup | `bytes`, `value` deleted | Prevents pipeline pollution |
+
+---
+
+### 3.4 Step 4 — INVOKE: `pub.string:compareStrings`
+
+**Purpose:** Compares the `deliveryAddress` and `notes` fields from `po_in` to determine whether they are equal. The result drives the subsequent BRANCH step.
+
+**Service Called:** `pub.string:compareStrings` (webMethods built-in)
+
+**Input Parameters Mapped (INPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `po_in/deliveryAddress` | `inString1` | MAPCOPY |
+| `po_in/notes` | `inString2` | MAPCOPY |
+
+**Output Variables Captured (OUTPUT MAP):**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `isEqual` | `isEqual` | Boolean-as-string result of comparison |
+
+**Pipeline Cleanup (OUTPUT MAP DELETE operations):**
+
+| Deleted Variable | Reason |
+|---|---|
+| `inString1` | Intermediate input — no longer needed |
+| `inString2` | Intermediate input — no longer needed |
+| `string` | Residual from prior step — cleaned up here |
+
+**Business Logic / Conditions:** `isEqual` will be `"true"` if `deliveryAddress` equals `notes`, and `"false"` otherwise. This value is used as the BRANCH switch variable in Step 6.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Validate Input | $none | No validation enforced |
+| Validate Output | $none | No validation enforced |
+| Comparison field 1 | `po_in/deliveryAddress` | Mapped to inString1 |
+| Comparison field 2 | `po_in/notes` | Mapped to inString2 |
+| Result captured | `isEqual` | String: "true" or "false" |
+| Cleanup | `inString1`, `inString2`, `string` deleted | Pipeline hygiene |
+
+---
+
+### 3.5 Step 5 — INVOKE: `Demo_PurchaseOrder.utils:mapPurchaseOrder`
+
+**Purpose:** Invokes the internal purchase order mapping utility to transform the inbound `po_in` data into the outbound `po_out` format required by MS Dynamics.
+
+**Service Called:** `Demo_PurchaseOrder.utils:mapPurchaseOrder` (custom internal service)
+
+**Input Parameters Mapped:** No explicit INPUT MAP is defined on this INVOKE node. The service reads directly from the current pipeline state (which includes `po_in`, `isEqual`, and any remaining pipeline variables at this point).
+
+**Output Variables Captured:** No explicit OUTPUT MAP is defined. Outputs are merged directly into the pipeline from the service's signature.
+
+**Business Logic / Conditions:** This is the primary data transformation step. The mapping service is expected to produce `po_out` (typed as `Demo_PurchaseOrder.documents:purchaseOrder_Out`) on the pipeline, which becomes the output signature of the top-level `processD365Invoice` service.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Validate Input | $none | No validation enforced |
+| Validate Output | $none | No validation enforced |
+| FQN | `Demo_PurchaseOrder.utils:mapPurchaseOrder` | Custom service in Demo_PurchaseOrder package |
+| Input MAP defined | No | Pipeline passed as-is |
+| Output MAP defined | No | Results merged into pipeline |
+
+---
+
+### 3.6 Step 6 — BRANCH on `isEqual`
+
+**Purpose:** Conditional branching based on the string value of the pipeline variable `isEqual`.
+
+**Branch Cases:**
+
+#### Branch Case: `"True"` (SEQUENCE, EXIT-ON=FAILURE)
+
+**Step 6a — INVOKE: `pub.math:addInts`**
+
+Performs an integer addition with hardcoded operands.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.math:addInts` | webMethods built-in |
+| `num1` | `12` | Hardcoded literal via MAPSET |
+| `num2` | `21` | Hardcoded literal via MAPSET |
+| Output captured | `value` | String representation of sum (33) |
+| Cleanup | `num1`, `num2` deleted | OUTPUT MAP DELETE |
+| Business purpose | Unclear from available metadata | Likely placeholder/test logic |
+
+#### Branch Case: `"$default"` (SEQUENCE, EXIT-ON=FAILURE)
+
+Executed when `isEqual` does not equal `"True"`.
+
+**Step 6b — INVOKE: `pub.math:max`**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.math:max` | webMethods built-in |
+| Input MAP | Not defined | No inputs mapped |
+| Output MAP | Not defined | No outputs captured |
+
+**Step 6c — INVOKE: `pub.math:min`**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.math:min` | webMethods built-in |
+| Input MAP | Not defined | No inputs mapped |
+| Output MAP | Not defined | No outputs captured |
+
+---
+
+### 3.7 Step 7 — INVOKE: `pub.jms:send`
+
+**Purpose:** Publishes a JMS TextMessage to the `EmpOrder` TOPIC via the `DEFAULT_IS_JMS_CONNECTION` alias. This is the outbound step that delivers the processed message toward MS Dynamics 365 via the JMS broker.
+
+**Service Called:** `pub.jms:send` (webMethods built-in)
+
+**Input Parameters Mapped (INPUT MAP — MAPSET hardcoded values):**
+
+| Parameter | Value Set | Notes |
+|---|---|---|
+| `connectionAliasName` | `DEFAULT_IS_JMS_CONNECTION` | Hardcoded JMS connection alias |
+| `destinationName` | `EmpOrder` | Hardcoded JMS destination name |
+| `destinationType` | `TOPIC` | Publishes to a JMS Topic (not Queue) |
+| `JMSMessage/body/string` | `Hello` | Hardcoded message body string |
+| `JMSMessage/header` | *(not populated)* | Optional; not set |
+| `JMSMessage/properties` | *(not populated)* | Optional; not set |
+| `useCSQ` | *(not set)* | Optional; default used |
+
+**Output Variables Captured:** No OUTPUT MAP defined for this step.
+
+**Business Logic / Conditions:** The JMS message body is currently a hardcoded string literal `"Hello"`. This may represent placeholder/in-progress implementation. The destination is a TOPIC, which is consistent with a Publish-Subscribe pattern where multiple subscribers (e.g., `subPOOrder` trigger) can receive the message.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Validate Input | $none | No validation enforced |
+| Validate Output | $none | No validation enforced |
+| Connection Alias | `DEFAULT_IS_JMS_CONNECTION` | Must be configured on target IS |
+| Destination | `EmpOrder` | JMS Topic name |
+| Destination Type | TOPIC | Publish-Subscribe pattern |
+| Message Body | `"Hello"` (hardcoded string) | Likely placeholder — not derived from po_in |
+
+---
+
+### 3.8 Step 8 — SEQUENCE: Catch Block (EXIT-ON=DONE)
+
+**Purpose:** Catches any failure propagated from the Try Block and re-raises it as a structured flow failure.
+
+#### Step 8a — INVOKE: `pub.flow:getLastError`
+
+Retrieves the most recent error information from the IS error context.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| Service | `pub.flow:getLastError` | webMethods built-in |
+| Input MAP | Empty | No inputs required |
+| Output MAP | Defined (empty body) | Outputs merged to pipeline (lastError record) |
+
+#### Step 8b — EXIT
+
+Re-raises the failure to the caller.
+
+| Attribute | Value | Notes |
+|---|---|---|
+| EXIT FROM | `$flow` | Exits entire flow |
+| SIGNAL | `FAILURE` | Signals failure to caller |
+| FAILURE-MESSAGE | `%lastError/error%` | Variable substitution from `getLastError` output |
+
+---
+
+# 4. Data Models
+
+## 4.1 `Demo_PurchaseOrder.documents:purchaseOrder_In`
+
+This document represents the inbound Purchase Order payload received from SAP. It is the primary input to the `processD365Invoice` service and is referenced throughout the flow logic.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `deliveryAddress` | String | java.lang.String | Delivery address for the purchase order. Used as `inString1` in the `compareStrings` comparison. |
+| `paymentTerms` | String | java.lang.String | Payment terms for the order. This field is Base64-decoded during processing via `pub.string:base64Decode`. |
+| `requestedDeliveryDate` | String | java.lang.String | The date on which delivery is requested. Initialised to empty string; not further processed in this flow. |
+| `notes` | String | java.lang.String | Free-text notes associated with the purchase order. Used as `inString2` in the `compareStrings` comparison. |
+
+## 4.2 `Demo_PurchaseOrder.documents:purchaseOrder_Out`
+
+This document represents the outbound response structure returned by the `processD365Invoice` service after processing. It is defined as the service output signature.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `response` | Record | IData | Nested response wrapper record (closed record). |
+| `response/status` | String | java.lang.String | Processing status indicator returned to the caller. |
+| `response/poNumber` | String | java.lang.String | The assigned Purchase Order number. |
+| `response/acknowledgementID` | String | java.lang.String | Acknowledgement identifier for the processed PO. |
+| `response/processedDate` | String | java.lang.String | Date/timestamp when the PO was processed. |
+| `response/message` | String | java.lang.String | Descriptive message accompanying the response (e.g., success or error details). |
+
+## 4.3 `Demo_Emp.doc:employee`
+
+This document type is defined in the `Demo_Emp` package and represents an employee entity. It is not directly used in the `processD365Invoice` flow but is part of the broader `Demo_Emp` package context.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `id` | Object | java.lang.Long | Unique employee identifier. |
+| `firstName` | String | java.lang.String | Employee first name. |
+| `lastName` | String | java.lang.String | Employee last name. |
+| `age` | Object | java.lang.Long | Employee age. |
+| `department` | String | java.lang.String | Department the employee belongs to. |
+| `position` | String | java.lang.String | Employee's job position/title. |
+| `email` | String | java.lang.String | Employee email address. |
+| `phone` | String | java.lang.String | Employee phone number. |
+| `address` | Record | IData | Nested address record. |
+| `address/street` | String | java.lang.String | Street component of the address. |
+| `address/city` | String | java.lang.String | City component of the address. |
+| `address/state` | String | java.lang.String | State component of the address. |
+| `address/zip` | String | java.lang.String | ZIP/postal code. |
+| `fullTime` | Object | java.lang.Boolean | Flag indicating full-time employment status. |
+| `skills` | String[] | java.lang.String (dim=1) | Array of skills associated with the employee. |
+
+## 4.4 `Demo_Emp.doc:employeeByType`
+
+This document type categorises employees by employment type. It is part of the `Demo_Emp` package context and is not directly referenced in the `processD365Invoice` flow.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `fullTime` | Record[] | IData (dim=1) | Array of full-time employee records. |
+| `fullTime[]/id` | Object | java.lang.Long | Full-time employee unique identifier. |
+| `fullTime[]/name` | String | java.lang.String | Full-time employee name. |
+| `fullTime[]/age` | Object | java.lang.Long | Full-time employee age. |
+| `fullTime[]/department` | String | java.lang.String | Department of the full-time employee. |
+| `fullTime[]/position` | String | java.lang.String | Position/title of the full-time employee. |
+| `fullTime[]/email` | String | java.lang.String | Email address of the full-time employee. |
+| `fullTime[]/phone` | String | java.lang.String | Phone number of the full-time employee. |
+| `fullTime[]/skills` | String[] | java.lang.String (dim=1) | Skills array for the full-time employee. |
+| `partTime` | Record[] | IData (dim=1) | Array of part-time employee records. |
+| `partTime[]/id` | Object | java.lang.Long | Part-time employee unique identifier. |
+| `partTime[]/name` | String | java.lang.String | Part-time employee name. |
+| `partTime[]/age` | Object | java.lang.Long | Part-time employee age. |
+| `partTime[]/department` | String | java.lang.String | Department of the part-time employee. |
+| `partTime[]/position` | String | java.lang.String | Position/title of the part-time employee. |
+| `partTime[]/email` | String | java.lang.String | Email address of the part-time employee. |
+| `partTime[]/phone` | String | java.lang.String | Phone number of the part-time employee. |
+| `partTime[]/skills` | String[] | java.lang.String (dim=1) | Skills array for the part-time employee. |
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 `Demo_PurchaseOrder.utils:mapPurchaseOrder`
+
+**Package:** `Demo_PurchaseOrder` | **Service Type:** Custom Flow/Java Service (internal utility)
+
+This service is invoked from within `processD365Invoice` as the data transformation step. It is responsible for mapping the inbound Purchase Order document structure (`purchaseOrder_In`) to the outbound response document structure (`purchaseOrder_Out`).
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `po_in` | Record (recref) | `Demo_PurchaseOrder.documents:purchaseOrder_In` |
+| Output | `po_out` | Record (recref) | `Demo_PurchaseOrder.documents:purchaseOrder_Out` |
+
+> **Note:** The exact signature of `Demo_PurchaseOrder.utils:mapPurchaseOrder` is inferred from its context within the call chain. No `flow.xml` or `node.ndf` for this service was included in the provided source files. The above reflects what can be deduced from the parent flow's invocation and the top-level service's output signature.
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Consumes `po_in` document of type `Demo_PurchaseOrder.documents:purchaseOrder_In` from the pipeline.
+- Expected to produce `po_out` document of type `Demo_PurchaseOrder.documents:purchaseOrder_Out` on the pipeline.
+- Performs field-level mapping from inbound PO fields (`deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, `notes`) to the outbound response structure (`response/status`, `response/poNumber`, `response/acknowledgementID`, `response/processedDate`, `response/message`).
+- The exact internal transformation logic is not available in the provided source files and would need to be reviewed separately.
+- This service resides in the `Demo_PurchaseOrder` package under the `utils` namespace.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.string:base64Decode` | Decodes a Base64-encoded string into a byte array. Used to decode the `paymentTerms` field from `po_in`. |
+| `pub.string:bytesToString` | Converts a byte array to a string representation. Used to convert the decoded Base64 byte array to a readable string. |
+| `pub.string:compareStrings` | Compares two strings for equality. Used to compare `po_in/deliveryAddress` against `po_in/notes`; returns `isEqual` flag. |
+| `pub.math:addInts` | Adds two integer values. Invoked in the BRANCH "True" path with hardcoded operands `num1=12`, `num2=21`. |
+| `pub.math:max` | Returns the maximum of a set of numeric values. Invoked in the BRANCH "$default" path; no inputs mapped. |
+| `pub.math:min` | Returns the minimum of a set of numeric values. Invoked in the BRANCH "$default" path; no inputs mapped. |
+| `pub.jms:send` | Sends a JMS message to a specified destination (QUEUE or TOPIC). Used to publish the processed PO message to the `EmpOrder` TOPIC via `DEFAULT_IS_JMS_CONNECTION`. |
+| `pub.flow:getLastError` | Retrieves the last error that occurred in the flow. Used in the Catch Block to capture error details for re-propagation. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `po_in` | recref → `Demo_PurchaseOrder.documents:purchaseOrder_In` | **Created** via MAP MAPSET initialisation | Step 1 — MAP: Initialise Document |
+| `po_in/deliveryAddress` | String | **Created** (set to `""`) | Step 1 — MAP: Initialise Document |
+| `po_in/paymentTerms` | String | **Created** (set to `""`) | Step 1 — MAP: Initialise Document |
+| `po_in/requestedDeliveryDate` | String | **Created** (set to `""`) | Step 1 — MAP: Initialise Document |
+| `po_in/notes` | String | **Created** (set to `""`) | Step 1 — MAP: Initialise Document |
+| `string` | String | **Created** — input to `base64Decode` (mapped from `po_in/paymentTerms`) | Step 2 — INVOKE `pub.string:base64Decode` (INPUT MAP) |
+| `value` | Object (byte[]) | **Created** — output of `base64Decode` | Step 2 — INVOKE `pub.string:base64Decode` (OUTPUT MAP) |
+| `bytes` | Object (byte[]) | **Created** — input to `bytesToString` (mapped from `value`) | Step 3 — INVOKE `pub.string:bytesToString` (INPUT MAP) |
+| `string` | String | **Modified** — output of `bytesToString` (decoded string) | Step 3 — INVOKE `pub.string:bytesToString` (OUTPUT MAP) |
+| `bytes` | Object | **Deleted** | Step 3 — INVOKE `pub.string:bytesToString` (OUTPUT MAP DELETE) |
+| `value` | Object | **Deleted** | Step 3 — INVOKE `pub.string:bytesToString` (OUTPUT MAP DELETE) |
+| `inString1` | String | **Created** — mapped from `po_in/deliveryAddress` | Step 4 — INVOKE `pub.string:compareStrings` (INPUT MAP) |
+| `inString2` | String | **Created** — mapped from `po_in/notes` | Step 4 — INVOKE `pub.string:compareStrings` (INPUT MAP) |
+| `isEqual` | String | **Created** — output of `compareStrings` | Step 4 — INVOKE `pub.string:compareStrings` (OUTPUT MAP) |
+| `inString1` | String | **Deleted** | Step 4 — INVOKE `pub.string:compareStrings` (OUTPUT MAP DELETE) |
+| `inString2` | String | **Deleted** | Step 4 — INVOKE `pub.string:compareStrings` (OUTPUT MAP DELETE) |
+| `string` | String | **Deleted** | Step 4 — INVOKE `pub.string:compareStrings` (OUTPUT MAP DELETE) |
+| `po_out` | recref → `Demo_PurchaseOrder.documents:purchaseOrder_Out` | **Created** (expected) — produced by `mapPurchaseOrder` | Step 5 — INVOKE `Demo_PurchaseOrder.utils:mapPurchaseOrder` |
+| `value` | String | **Created** — output of `addInts` (sum result) | Step 6a — INVOKE `pub.math:addInts` (BRANCH "True") |
+| `num1` | String | **Created** then **Deleted** | Step 6a — INVOKE `pub.math:addInts` INPUT MAP / OUTPUT MAP DELETE |
+| `num2` | String | **Created** then **Deleted** | Step 6a — INVOKE `pub.math:addInts` INPUT MAP / OUTPUT MAP DELETE |
+| `connectionAliasName` | String | **Created** (set to `DEFAULT_IS_JMS_CONNECTION`) | Step 7 — INVOKE `pub.jms:send` (INPUT MAP MAPSET) |
+| `destinationName` | String | **Created** (set to `EmpOrder`) | Step 7 — INVOKE `pub.jms:send` (INPUT MAP MAPSET) |
+| `destinationType` | String | **Created** (set to `TOPIC`) | Step 7 — INVOKE `pub.jms:send` (INPUT MAP MAPSET) |
+| `JMSMessage/body/string` | String | **Created** (set to `"Hello"`) | Step 7 — INVOKE `pub.jms:send` (INPUT MAP MAPSET) |
+| `lastError` | Record | **Created** — populated by `getLastError` (catch path only) | Step 8a — INVOKE `pub.flow:getLastError` |
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Flow-Level Try/Catch Block
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any service invocation or MAP step within the Try Block (SEQUENCE EXIT-ON=FAILURE) raises an unhandled exception or service failure |
+| Scope | Entire Try Block: document initialisation through JMS publish |
+| Catch Block | SEQUENCE (EXIT-ON=DONE) — activated when Try Block exits with FAILURE signal |
+| Service Called | `pub.flow:getLastError` |
+| Result/Outcome | Retrieves the `lastError` record from IS error context; the `error` field is extracted via `%lastError/error%` variable substitution |
+| Re-raise Mechanism | `EXIT FROM=$flow SIGNAL=FAILURE FAILURE-MESSAGE=%lastError/error%` |
+| Effect on Caller | The calling client receives a FAILURE signal with the original error message propagated as the failure message |
+| Audit on Error | Enabled (`auditsettings/onError: true`) — IS will audit the error event even though general auditing is off |
+
+## 8.2 JMS Send Failure (No Explicit Handling)
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `pub.jms:send` fails (e.g., broker unavailable, destination not found, connection alias misconfigured) |
+| Action | Failure propagates to the wrapping Try Block SEQUENCE (EXIT-ON=FAILURE), which then activates the Catch Block |
+| Service Called | `pub.flow:getLastError` (via Catch Block) |
+| Result/Outcome | Error is re-raised as flow FAILURE with JMS error message |
+| No Retry | Retry Max is set to 0; no automatic retry of the send operation |
+| No Circuit Breaker | Circuit Breaker is disabled; no open-circuit protection for the JMS endpoint |
+
+## 8.3 Absent Validation Handling
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Invalid or missing input data in `po_in` fields |
+| Action | No input/output validation is configured (`svc_in_validator_options: none`, `svc_out_validator_options: none`) |
+| Result/Outcome | Invalid data will pass through unchecked until a downstream operation fails; error then caught by the Try/Catch structure |
+| Recommendation | Input validation should be enabled or pre-validation steps added for production robustness |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 JMS Connection Alias — `DEFAULT_IS_JMS_CONNECTION`
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Alias Name | `DEFAULT_IS_JMS_CONNECTION` | Must exist on the target Integration Server |
+| Alias Type | JMS Connection Factory Alias | Configured via IS Administrator → Messaging → JMS Settings |
+| Connection Type | Must support TOPIC destinations | Used for Publish-Subscribe pattern |
+| Broker Compatibility | JMS 1.1 compliant broker required | e.g., webMethods Broker, Universal Messaging, ActiveMQ, or equivalent |
+| Status | Must be ENABLED on target IS | Disabled alias will cause `pub.jms:send` to fail |
+| Applicable To | `pub.jms:send` (Step 7) | `connectionAliasName` hardcoded in flow |
+| Also Used By | `Demo_PurchaseOrder.triggers:subPOOrder` | Same alias referenced in trigger `aliasName` |
+
+## 9.2 JMS Destination — `EmpOrder` TOPIC
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Destination Name | `EmpOrder` | Hardcoded in flow Step 7 MAPSET |
+| Destination Type | TOPIC | Hardcoded as `TOPIC` in flow Step 7 MAPSET |
+| Must Exist On Broker | Yes | The topic must be pre-created or auto-created on the JMS broker |
+| Durable Subscription | Not configured in publisher | Consumer trigger (`subPOOrder`) uses non-durable subscription (no `durableSubscriberName` set) |
+| Subscriber | `Demo_PurchaseOrder.triggers:subPOOrder` | Listens to `EmpOrder` TOPIC; routes to `Demo_Emp.service:processEmployeeDetails` |
+
+## 9.3 IS Package Deployment — `Demo_Emp`
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `Demo_Emp` | Must be installed and enabled on target IS |
+| Contains Service | `Demo_Emp.service:processD365Invoice` | Top-level entry point |
+| Contains Documents | `Demo_Emp.doc:employee`, `Demo_Emp.doc:employeeByType` | Supporting document types |
+| HTTP Listener | Must be active on target IS | Service is exposed via HTTP REST |
+| Allowed HTTP Methods | DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, TRACE | Configured in node.ndf |
+
+## 9.4 IS Package Deployment — `Demo_PurchaseOrder`
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Package Name | `Demo_PurchaseOrder` | Must be installed and enabled on target IS |
+| Contains Service | `Demo_PurchaseOrder.utils:mapPurchaseOrder` | Internal mapping utility — must be present |
+| Contains Documents | `Demo_PurchaseOrder.documents:purchaseOrder_In`, `Demo_PurchaseOrder.documents:purchaseOrder_Out` | Referenced as recref types in service signature |
+| Contains Trigger | `Demo_PurchaseOrder.triggers:subPOOrder` | JMS trigger subscribed to `EmpOrder` TOPIC |
+| Trigger Enabled | Must be ENABLED for end-to-end flow | Source NDF shows `<Boolean name="enabled">false</Boolean>` — must be enabled for production |
+| Execute User | `Administrator` | The trigger executes services under this IS user account; ensure account has appropriate permissions |
+
+## 9.5 Expected Input Format
+
+The following is an example of the expected `purchaseOrder_In` document structure that should be supplied as the `po_in` input to the service, consistent with the `Demo_PurchaseOrder.documents:purchaseOrder_In` document type:
+
+```json
+{
+  "po_in": {
+    "deliveryAddress": "123 Main Street, New York, NY 10001",
+    "paymentTerms": "TkVUMzA=",
+    "requestedDeliveryDate": "2025-12-31",
+    "notes": "Urgent delivery required"
+  }
+}
+```
+
+> **Note:** The `paymentTerms` value is expected to be **Base64-encoded** prior to submission, as the flow decodes it via `pub.string:base64Decode` in Step 2.
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create an HTTP REST endpoint** that accepts inbound requests with HTTP methods DELETE, GET, PATCH, POST, and PUT, bound to the integration entry point.
+2. **Define the input document model** equivalent to `purchaseOrder_In` with four string fields: `deliveryAddress`, `paymentTerms`, `requestedDeliveryDate`, `notes`.
+3. **Define the output document model** equivalent to `purchaseOrder_Out` with a nested `response` record containing: `status`, `poNumber`, `acknowledgementID`, `processedDate`, `message`.
+4. **Implement document initialisation** — on receipt of the inbound payload, initialise all fields of the PO input document with safe empty string defaults to prevent null-handling issues.
+5. **Implement Base64 decoding** of the `paymentTerms` field — use the target platform's Base64 decode utility to convert the encoded string to a byte array, then convert the byte array to a UTF-8 string.
+6. **Implement field comparison** — compare the `deliveryAddress` and `notes` fields from the input document for string equality; store the boolean result.
+7. **Invoke the PO mapping transformation** — implement or call an equivalent of `mapPurchaseOrder` to transform the `purchaseOrder_In` structure to `purchaseOrder_Out`. This mapping must produce all response fields (`status`, `poNumber`, `acknowledgementID`, `processedDate`, `message`).
+8. **Implement conditional branching** — based on the equality comparison result:
+   - If equal (`true`): perform integer addition of `12 + 21 = 33`; capture result.
+   - If not equal (default): invoke max and min operations (note: no operands are currently mapped — review intent before migration).
+9. **Implement JMS publish** — publish a message to a JMS/messaging topic named `EmpOrder` via a configured connection. The current implementation sends a hardcoded string `"Hello"`; the migration should evaluate whether the actual transformed PO payload should be sent instead.
+10. **Implement error handling** — wrap all business logic in a try/catch equivalent; on any failure, capture the error details and re-raise/propagate the failure to the caller with the error message.
+11. **Implement downstream JMS consumer** — create an equivalent of the `subPOOrder` JMS trigger subscribed to the `EmpOrder` topic that routes received messages to the `processEmployeeDetails` service equivalent.
+12. **Enable and test the trigger** — the source `subPOOrder` trigger is currently disabled (`enabled=false`); ensure it is activated in the target environment.
+
+## 10.2 Key Business Rules
+
+- **Input data initialisation:** All `purchaseOrder_In` fields must be initialised to empty strings before processing, regardless of what the caller provides. This prevents downstream null-pointer failures.
+- **Base64-encoded `paymentTerms`:** The `paymentTerms` field in the inbound payload is always expected to be Base64-encoded. The decoded value is a plain string used internally.
+- **Field comparison drives branching:** The equality of `deliveryAddress` and `notes` is the sole condition for the BRANCH logic. When equal, an integer addition (`12 + 21`) is performed. When not equal, `max` and `min` operations are invoked (with no inputs currently mapped).
+- **Hardcoded JMS message body:** The current implementation publishes the literal string `"Hello"` as the JMS message body, independent of any PO data. This is likely placeholder logic and should be reviewed and replaced with actual transformed payload before production use.
+- **JMS destination is a TOPIC (not QUEUE):** The Publish-Subscribe pattern requires publishing to a TOPIC, allowing multiple consumers. The `EmpOrder` TOPIC is the designated destination.
+- **JMS connection alias is hardcoded:** The alias `DEFAULT_IS_JMS_CONNECTION` is hardcoded in the flow. Any target environment must have this alias configured identically, or the flow must be updated.
+- **No retry on failure:** Retry Max is 0. Any transient failure (e.g., JMS broker temporarily unavailable) will immediately invoke the catch block and return an error to the caller.
+- **No circuit breaker protection:** There is no circuit breaker configured. Repeated failures will not be throttled or short-circuited automatically.
+- **No input/output validation:** The service does not validate input or output documents against their schemas. Validation must be enforced either externally or added to the reimplemented service.
+- **Audit on error only:** The service only audits on error events; normal start/stop execution events are not audited.
+- **Stateless service:** The service is stateless (`stateless=yes`); no session state is maintained between invocations.
+- **Trigger executor account:** The JMS trigger `subPOOrder` runs under the `Administrator` account. In production, a dedicated service account with least-privilege access is recommended.
+- **Trigger currently disabled:** `subPOOrder` is disabled in source (`enabled=false`). This trigger must be explicitly enabled in the target environment for end-to-end message consumption to function.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `Demo_Emp.service:processD365Invoice` | `Demo_Emp` | Top-level orchestrating flow service |
+| `Demo_Emp.doc:employee` | `Demo_Emp` | Document type — employee entity (not directly used in this flow) |
+| `Demo_Emp.doc:employeeByType` | `Demo_Emp` | Document type — employees by type (not directly used in this flow) |
+| `Demo_PurchaseOrder.utils:mapPurchaseOrder` | `Demo_PurchaseOrder` | Custom mapping utility service — called from main flow |
+| `Demo_PurchaseOrder.documents:purchaseOrder_In` | `Demo_PurchaseOrder` | Input document type — recref used in service signature and flow |
+| `Demo_PurchaseOrder.documents:purchaseOrder_Out` | `Demo_PurchaseOrder` | Output document type — recref used in service output signature |
+| `Demo_PurchaseOrder.triggers:subPOOrder` | `Demo_PurchaseOrder` | JMS trigger — subscribes to `EmpOrder` TOPIC; routes to `processEmployeeDetails` |
+| `pub.string:base64Decode` | webMethods IS Built-in | Built-in string utility |
+| `pub.string:bytesToString` | webMethods IS Built-in | Built-in string utility |
+| `pub.string:compareStrings` | webMethods IS Built-in | Built-in string utility |
+| `pub.math:addInts` | webMethods IS Built-in | Built-in math utility |
+| `pub.math:max` | webMethods IS Built-in | Built-in math utility |
+| `pub.math:min` | webMethods IS Built-in | Built-in math utility |
+| `pub.jms:send` | webMethods IS Built-in | Built-in JMS publisher |
+| `pub.flow:getLastError` | webMethods IS Built-in | Built-in error retrieval |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for the `processD365Invoice` integration, from the originating SAP system through the Integration Server processing chain to the MS Dynamics 365 target via JMS, and the downstream trigger routing.
+
+The inbound SAP system calls the Integration Server via HTTP REST. The flow executes internal processing steps (initialisation, Base64 decode, string comparison, PO mapping, conditional logic) before publishing to the JMS broker. The `subPOOrder` trigger then picks up the message from the `EmpOrder` TOPIC and routes it to the `processEmployeeDetails` service, completing the Publish-Subscribe cycle toward MS Dynamics.
+
+```
+SAP System          IS: processD365Invoice      pub.string         Demo_PurchaseOrder        JMS Broker        IS: subPOOrder       IS: processEmployeeDetails
+     |                        |                      |                    utils:mapPO              |                   |                        |
+     |---HTTP REST POST------->|                      |                        |                   |                   |                        |
+     |   (po_in payload)      |                      |                        |                   |                   |                        |
+     |                        |--MAP: init po_in----->|                        |                   |                   |                        |
+     |                        |  (deliveryAddress="") |                        |                   |                   |                        |
+     |                        |  (paymentTerms="")    |                        |                   |                   |                        |
+     |                        |  (reqDelivDate="")    |                        |                   |                   |                        |
+     |                        |  (notes="")           |                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--base64Decode-------->|                        |                   |                   |                        |
+     |                        |  (paymentTerms→string)|                        |                   |                   |                        |
+     |                        |<--value (byte[])------|                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--bytesToString------->|                        |                   |                   |                        |
+     |                        |  (value→bytes)        |                        |                   |                   |                        |
+     |                        |<--string (decoded)----|                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--compareStrings------->|                        |                   |                   |                        |
+     |                        |  (deliveryAddr vs notes)|                       |                   |                   |                        |
+     |                        |<--isEqual (true/false)-|                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--INVOKE mapPurchaseOrder------------------->   |                   |                   |                        |
+     |                        |  (po_in on pipeline)  |                        |                   |                   |                        |
+     |                        |<----po_out (response)----------------------------                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--BRANCH on isEqual--->|                        |                   |                   |                        |
+     |                        |  [True]: addInts(12+21)|                       |                   |                   |                        |
+     |                        |  [$default]: max/min  |                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |--pub.jms:send---------------------------------->|                   |                   |                        |
+     |                        |  (dest=EmpOrder TOPIC)|                        |                   |                   |                        |
+     |                        |  (body="Hello")       |                        |                   |                   |                        |
+     |                        |                      |                        |--publish to EmpOrder TOPIC----------->|                        |
+     |                        |                      |                        |                   |                   |                        |
+     |                        |                      |                        |                   |---route to-------->|                        |
+     |                        |                      |                        |                   |  (Rule1)           |---processEmployeeDetails-->|
+     |                        |                      |                        |                   |                   |   (MS Dynamics target) |
+     |<--HTTP Response (po_out)|                      |                        |                   |                   |                        |
+     |                        |                      |                        |                   |                   |                        |
+     |          [ON ERROR]     |                      |                        |                   |                   |                        |
+     |                        |--getLastError-------->|                        |                   |                   |                        |
+     |                        |<--lastError record----|                        |                   |                   |                        |
+     |<--FAILURE (%lastError/error%)-                 |                        |                   |                   |                        |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following indented ASCII-art tree represents the complete nested FLOW/SEQUENCE/BRANCH/INVOKE/MAP structure of `Demo_Emp.service:processD365Invoice` as defined in `flow.xml`, showing all EXIT conditions, step labels, and structural nesting.
+
+```
+FLOW [VERSION=3.1, CLEANUP=true]
+│
+└── SEQUENCE [EXIT-ON=SUCCESS]  ← "Main Block"
+    │
+    ├── SEQUENCE [EXIT-ON=FAILURE]  ← "Try Block"
+    │   │
+    │   ├── MAP [MODE=STANDALONE]  ← "initialize the document"
+    │   │   └── MAPSET: /po_in → Demo_PurchaseOrder.documents:purchaseOrder_In
+    │   │       ├── deliveryAddress  = ""
+    │   │       ├── paymentTerms     = ""
+    │   │       ├── requestedDeliveryDate = ""
+    │   │       └── notes            = ""
+    │   │
+    │   ├── INVOKE: pub.string:base64Decode
+    │   │   ├── MAP [INPUT]
+    │   │   │   └── MAPCOPY: /po_in/paymentTerms → /string
+    │   │   └── MAP [OUTPUT]
+    │   │       └── MAPCOPY: /value → /value
+    │   │
+    │   ├── INVOKE: pub.string:bytesToString
+    │   │   ├── MAP [INPUT]
+    │   │   │   └── MAPCOPY: /value → /bytes
+    │   │   └── MAP [OUTPUT]
+    │   │       ├── MAPCOPY:  /string → /string
+    │   │       ├── MAPDELETE: /bytes
+    │   │       └── MAPDELETE: /value
+    │   │
+    │   ├── INVOKE: pub.string:compareStrings
+    │   │   ├── MAP [INPUT]
+    │   │   │   ├── MAPCOPY: /po_in/deliveryAddress → /inString1
+    │   │   │   └── MAPCOPY: /po_in/notes           → /inString2
+    │   │   └── MAP [OUTPUT]
+    │   │       ├── MAPCOPY:  /isEqual → /isEqual
+    │   │       ├── MAPDELETE: /inString1
+    │   │       ├── MAPDELETE: /inString2
+    │   │       └── MAPDELETE: /string
+    │   │
+    │   ├── INVOKE: Demo_PurchaseOrder.utils:mapPurchaseOrder
+    │   │   └── (no INPUT/OUTPUT MAP defined — pipeline passed directly)
+    │   │
+    │   ├── BRANCH [SWITCH=/isEqual]
+    │   │   ├── SEQUENCE [NAME="True", EXIT-ON=FAILURE]
+    │   │   │   └── INVOKE: pub.math:addInts
+    │   │   │       ├── MAP [INPUT]
+    │   │   │       │   ├── MAPSET: /num1 = "12"
+    │   │   │       │   └── MAPSET: /num2 = "21"
+    │   │   │       └── MAP [OUTPUT]
+    │   │   │           ├── MAPCOPY:  /value → /value
+    │   │   │           ├── MAPDELETE: /num1
+    │   │   │           └── MAPDELETE: /num2
+    │   │   │
+    │   │   └── SEQUENCE [NAME="$default", EXIT-ON=FAILURE]
+    │   │       ├── INVOKE: pub.math:max
+    │   │       │   └── (no INPUT/OUTPUT MAP defined)
+    │   │       └── INVOKE: pub.math:min
+    │   │           └── (no INPUT/OUTPUT MAP defined)
+    │   │
+    │   └── INVOKE: pub.jms:send
+    │       └── MAP [INPUT]
+    │           ├── MAPSET: /connectionAliasName = "DEFAULT_IS_JMS_CONNECTION"
+    │           ├── MAPSET: /destinationName     = "EmpOrder"
+    │           ├── MAPSET: /destinationType     = "TOPIC"
+    │           └── MAPSET: /JMSMessage/body/string = "Hello"
+    │
+    └── SEQUENCE [EXIT-ON=DONE]  ← "Catch Block"
+        ├── INVOKE: pub.flow:getLastError
+        │   └── MAP [OUTPUT] (empty — outputs merged to pipeline)
+        │
+        └── EXIT [FROM=$flow, SIGNAL=FAILURE, FAILURE-MESSAGE="%lastError/error%"]
+```
+
+---
+
+*— End of Design Document —*

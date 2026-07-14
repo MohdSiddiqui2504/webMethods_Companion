@@ -1,0 +1,913 @@
+# COMPLETE DESIGN DOCUMENT
+**Service:** `ManExternalPhotoProcessingProvider.service:addManheimPhotos`
+**Type:** webMethods Integration Server — Publish-Subscribe
+
+---
+
+## Metadata Table
+
+| Field | Value |
+|---|---|
+| Interface ID | INT_00007 |
+| Source Package | ManExternalPhotoProcessingProvider |
+| Source Service | addManheimPhotos |
+| Source System | External Photo System |
+| FQN (Top-Level Service) | ManExternalPhotoProcessingProvider.service:addManheimPhotos |
+| Protocol(s) | HTTP REST (inbound); webMethods Broker (outbound); SAP RFC via WmSAP Adapter (outbound to SAP) |
+| Integration Pattern | Publish-Subscribe |
+| Pattern Description | Publishes or subscribes to messages via a messaging broker (JMS/WMQ) |
+| HTTP Methods | N/A |
+| Internal Call Chain | addManheimPhotos → validateMaterialNumber → getMaterail → logAddManheimPhoto → validatePhotoReferences |
+| End-to-End Flow Description | SOURCE: `addManheimPhotos` is the top-level entry point. Starts with `ManExternalPhotoProcessingProvider.wsdl:photoProcessor`. Publishes using trigger `ManExternalPhotoProcessingTrigger.trigger:processPhoto`. Subscribing service: `ManExternalProcessingConsumer.service:processPhoto`. Delivers data to SAP via adapter connection. INTERNAL CHAIN: addManheimPhotos → validateMaterialNumber → getMaterail → logAddManheimPhoto → validatePhotoReferences. |
+| Target / End Service | ManExternalPhotoProcessingProvider.service:addManheimPhotos |
+| Target System | SAP |
+| Target Endpoint | SAP |
+| Dependent Package(s) | ManExternalPhotoProcessingProvider |
+| Audit Level | *(not configured — off)* |
+| Retry Max | *(not configured — 0)* |
+| Circuit Breaker | *(not configured)* |
+
+---
+
+# 1. Overview
+
+## 1.1 Service Purpose
+
+This integration receives external photo metadata submitted by an external photo provider (identified as the "Manheim" external photo system) and orchestrates the processing, validation, and downstream delivery of those photos to an SAP system. The service acts as the top-level inbound entry point for photo addition requests. Upon receipt, it:
+
+1. Logs the inbound photo request for audit traceability.
+2. Validates that the supplied SAP material number is recognised and well-formed.
+3. When validation is successful, validates individual photo references (URLs, types, and ordering).
+4. Constructs a typed broker document (`ManExternalPhotoProcessingTrigger.doc:externalPhoto`) and publishes it to the webMethods Broker, where a downstream trigger (`ManExternalPhotoProcessingTrigger.trigger:processPhoto`) delivers it to the subscribing consumer service (`ManExternalProcessingConsumer.service:processPhoto`).
+5. The subscribing consumer ultimately delivers the photo data to the SAP system via the WmSAP Adapter using SAP RFC calls.
+6. If any step in the validation or publication chain fails, the service captures the last error, sets a failure result, and sends an error notification email via `ManExternalProcessingConsumer.utl:emailItem`.
+
+The integration follows a Publish-Subscribe pattern. The publisher (`addManheimPhotos`) is decoupled from the SAP consumer; reliability and delivery are managed by the webMethods Broker messaging infrastructure. A conditional branch on the `fullRefresh` Boolean flag controls whether the full-refresh flag is propagated to the published document before submission.
+
+## 1.2 Service Description from Source
+
+> *Verbatim from `node.ndf` node_comment field:*
+>
+> ```
+> Comments: Starts with ManExternalPhotoProcessingProvider.wsdl:photoProcessor then calls service .
+> Publish and subscribe using trigger ManExternalPhotoProcessingTrigger.trigger:processPhoto
+>
+> subscribing service ManExternalProcessingConsumer.service:processPhoto
+> ```
+
+## 1.3 High-Level Flow Summary
+
+1. **Pipeline Save (Debug Utility):** Calls `pub.flow:savePipelineToFile` with hardcoded `fileName = "20150414a"` to persist the pipeline state to a file for debugging purposes.
+2. **Pipeline Restore (Disabled):** Calls `pub.flow:restorePipelineFromFile` — this step is **disabled** (`DISABLED="true"`) and does not execute at runtime.
+3. **Log Inbound Request:** Calls `ManExternalPhotoProcessingProvider.service:logAddManheimPhoto`, passing the full `externalPhoto` record (including `application`, `createdBy`, `materialNuimber`, `fullRefresh`, and `item[]` array) to log the inbound photo request.
+4. **Outer SEQUENCE (EXIT-ON=SUCCESS):** Wraps the main processing logic; exits on the first successful outcome.
+5. **Inner SEQUENCE (EXIT-ON=FAILURE):** Wraps the validation and publish steps; exits if any child step fails.
+6. **Validate Material Number:** Calls `ManExternalPhotoProcessingProvider.service:validateMaterialNumber`, mapping `externalPhoto/materialNuimber` → `inputMaterial`. Returns `return/result` (true/false).
+7. **BRANCH on `/return/result`:** Routes flow based on material number validation outcome.
+8. **Branch TRUE — Validate Photo References (Disabled):** Calls `ManExternalPhotoProcessingProvider.service:validatePhotoReferences` — this step is **disabled** (`DISABLED="true"`) and does not execute at runtime. Would have validated individual photo items.
+9. **Branch TRUE — Inner BRANCH on `/return/result` (from validatePhotoReferences):**
+   - **TRUE path:** Maps `externalPhoto` fields (`application`, `item[]`, `createdBy`, `fullRefresh` via `WmTransformationServices:StringToBoolean`, `outputMaterial → materialNuimber`) into `ManExternalPhotoProcessingTrigger.doc:externalPhoto` broker document.
+   - **BRANCH on `fullRefresh`:** If `fullRefresh` evaluates to `$null`, copies the `fullRefresh` value from `externalPhoto` into the broker document. A `$default` branch copies the `return` record through unchanged.
+   - **Publish:** Calls `pub.publish:publish` with `documentTypeName = "ManExternalPhotoProcessingTrigger.doc:externalPhoto"` and the assembled document as `document`.
+   - **DEFAULT path:** Copies `return` through to pipeline unchanged.
+10. **Branch DEFAULT (material validation failed):** Copies `return` record through to pipeline.
+11. **Error Handler SEQUENCE (EXIT-ON=DONE):** Calls `pub.flow:getLastError` to retrieve exception information; maps `lastError/error` → `return/message`; sets `return/result = "false"`.
+12. **BRANCH on `/return/result` (outer):** If result is `false`, calls `ManExternalProcessingConsumer.utl:emailItem` with email content comprising `externalPhoto/application`, `externalPhoto/materialNuimber`, `return/message`, and subject line `"External Photo Processing - Error receiving photos"`.
+
+---
+
+# 2. Service Signature
+
+## 2.1 Input Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `externalPhoto` (recref) | `record` — `ManExternalPhotoProcessingProvider.doc:externalPhoto` | Top-level wrapper record containing the full external photo payload including material number, photo items, application identifier, creator, and full-refresh flag. This is a document reference (recref) to the canonical `externalPhoto` document type. |
+
+> **Note:** The `sig_in` record is typed as `field_type: recref` referencing `ManExternalPhotoProcessingProvider.doc:externalPhoto`. The field is nillable and marked `is_public: false`.
+
+## 2.2 Output Parameters
+
+| Parameter | Type | Description |
+|---|---|---|
+| `return` | `record` — `FmSystem.SysTypes:Result` (recref) | Standard result wrapper record. Contains at minimum `result` (boolean string: `"true"` / `"false"`) and `message` (string, populated with error description on failure). |
+
+## 2.3 Service Configuration
+
+| Property | Value |
+|---|---|
+| Service Type | Flow (svc_type: flow, svc_subtype: default) |
+| Signature Type | java 3.5 |
+| Stateless | No |
+| Audit Level | Off (`audit_level: off`, `auditoption: 0`) |
+| Audit on Error | true (`auditsettings/onError: true`) |
+| Audit on Start | false |
+| Audit on Stop | false |
+| Retry Max | 0 |
+| Retry Interval | 0 ms |
+| Circuit Breaker | Not configured |
+| HTTP Methods | N/A |
+| Caching | No |
+| Prefetch | No |
+| Pipeline Cleanup | true (`CLEANUP="true"` in flow.xml) |
+| Input Validation | None (`svc_in_validator_options: none`) |
+| Output Validation | None (`svc_out_validator_options: none`) |
+| Is Public | false |
+| System Service | No |
+| Template Type | html |
+| Check Internal ACLs | No |
+| iContext Policy | $null |
+
+---
+
+# 3. Detailed Flow Logic
+
+The `addManheimPhotos` flow is structured as a single top-level `FLOW` with `CLEANUP="true"`. The outermost level contains: two pipeline file utility invocations (one disabled), a logging call, a primary outer `SEQUENCE EXIT-ON=SUCCESS` containing an inner `SEQUENCE EXIT-ON=FAILURE` for core validation and publish logic, a sibling `SEQUENCE EXIT-ON=DONE` for error capture and result population, and a terminal `BRANCH` for error notification. This pattern implements a try/catch-style construct: the `EXIT-ON=FAILURE` sequence exits early if any child step fails, the `EXIT-ON=SUCCESS` outer sequence exits as soon as the inner sequence succeeds, and the `EXIT-ON=DONE` sequence always executes to capture any error state.
+
+---
+
+### 3.1 Step 1 — pub.flow:savePipelineToFile
+
+**Service Called:** `pub.flow:savePipelineToFile` *(webMethods built-in)*
+
+**Purpose:** Saves the current pipeline state to a file. This is a debugging/diagnostic utility step that snapshots the pipeline at the point of entry.
+
+**Input Mapping:**
+
+| Target Field | Source / Value | Notes |
+|---|---|---|
+| `fileName` | Hardcoded literal: `"20150414a"` | Set via MAPSET Setter |
+
+**Output:** None captured from output map.
+
+**Notes:** This step appears to be a legacy debugging artefact. The hardcoded filename `"20150414a"` suggests it was introduced during development in April 2015. It runs on every invocation and will write a pipeline file to the Integration Server's configured file path. **This should be reviewed and removed or disabled in a production migration.**
+
+---
+
+### 3.2 Step 2 — pub.flow:restorePipelineFromFile *(DISABLED)*
+
+**Service Called:** `pub.flow:restorePipelineFromFile` *(webMethods built-in)*
+
+**Status:** `DISABLED="true"` — **this step does not execute at runtime.**
+
+**Input Mapping (defined but inactive):**
+
+| Target Field | Source / Value |
+|---|---|
+| `fileName` | Hardcoded literal: `"20150414a"` |
+| `merge` | Not mapped (optional field) |
+
+**Notes:** This paired restore step was presumably used in conjunction with Step 1 for pipeline replay during debugging. It is disabled and has no runtime effect.
+
+---
+
+### 3.3 Step 3 — ManExternalPhotoProcessingProvider.service:logAddManheimPhoto
+
+**Service Called:** `ManExternalPhotoProcessingProvider.service:logAddManheimPhoto`
+
+**Purpose:** Logs the inbound photo request for audit and traceability purposes before any validation is attempted.
+
+**Input Mapping:**
+
+| Target Field | Source Field | Notes |
+|---|---|---|
+| `externalPhoto/application` | `externalPhoto/application` | Copied via MAPCOPY |
+| `externalPhoto/createdBy` | `externalPhoto/createdBy` | Copied via MAPCOPY |
+| `externalPhoto/materialNuimber` | `externalPhoto/materialNuimber` | Note: field name contains a typo — "Nuimber" not "Number" |
+| `externalPhoto/fullRefresh` | `externalPhoto/fullRefresh` | java.lang.Boolean object type |
+| `externalPhoto/item[]` | `externalPhoto/item[]` | Array of photo item records (closed record) |
+
+**Output:** No output fields explicitly captured from this service's output map. The service is invoked for its side effect (logging).
+
+**Attribute Detail:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPCOPY | `/externalPhoto;2;0` → `/externalPhoto;2;0` | Full record copy |
+| Validate-In | $none | No input validation |
+| Validate-Out | $none | No output validation |
+
+---
+
+### 3.4 Step 4 — SEQUENCE EXIT-ON=SUCCESS (Outer Processing Sequence)
+
+**Type:** SEQUENCE, EXIT-ON=SUCCESS
+
+**Purpose:** Wraps all core processing logic. The sequence exits as soon as any child sequence/step succeeds. This provides the outer boundary of the try/catch construct. Contains two child sequences: the main validation+publish inner sequence (EXIT-ON=FAILURE) and the error handler sequence (EXIT-ON=DONE).
+
+---
+
+### 3.5 Step 5 — SEQUENCE EXIT-ON=FAILURE (Inner Validation and Publish Sequence)
+
+**Type:** SEQUENCE, EXIT-ON=FAILURE
+
+**Purpose:** Executes all validation and publish steps. Exits immediately upon first failure, allowing the error handler sequence (Step 3.11) to capture the error state.
+
+---
+
+### 3.6 Step 6 — ManExternalPhotoProcessingProvider.service:validateMaterialNumber
+
+**Service Called:** `ManExternalPhotoProcessingProvider.service:validateMaterialNumber`
+
+**Purpose:** Validates that the material number supplied in the inbound photo document is a valid, recognised SAP material number. This is consistent with the downstream SAP RFC delivery requirement.
+
+**Input Mapping:**
+
+| Target Field | Source Field | Notes |
+|---|---|---|
+| `inputMaterial` | `externalPhoto/materialNuimber` | MAPCOPY: `/externalPhoto/materialNuimber` → `/inputMaterial` |
+
+**Output Variables Captured:**
+
+| Variable | Type | Notes |
+|---|---|---|
+| `return` | `FmSystem.SysTypes:Result` recref | Contains `result` (boolean string) and `message` |
+| `outputMaterial` | string | Normalised/formatted material number returned by the validator |
+
+**Attribute Detail:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPCOPY | `externalPhoto/materialNuimber` → `inputMaterial` | Named "Link" |
+| Validate-In | $none | |
+| Validate-Out | $none | |
+
+---
+
+### 3.7 Step 7 — BRANCH on /return/result (Material Validation Outcome)
+
+**Type:** BRANCH, SWITCH=`/return/result`
+
+**Purpose:** Routes flow based on the boolean string result of material number validation. Two named branches are defined:
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `true` | `return/result == "true"` | Proceed to photo reference validation and publish |
+| `$default` | Any other value (including `"false"` or null) | Copy `return` through and exit sequence with failure |
+
+---
+
+### 3.8 Step 8 — ManExternalPhotoProcessingProvider.service:validatePhotoReferences *(DISABLED)*
+
+**Service Called:** `ManExternalPhotoProcessingProvider.service:validatePhotoReferences`
+
+**Status:** `DISABLED="true"` — **this step does not execute at runtime.**
+
+**Purpose (intended when enabled):** Would validate the individual photo reference items within the `externalPhoto/item[]` array — checking `photoUrl`, `photoType`, and `photoOrder` for each photo entry. The service accepts `inPhoto` (recref to `ManExternalPhotoProcessingProvider.doc:externalPhoto`), `skipInvalidPhoto` (string flag), and `externalPhoto` as inputs.
+
+**Input Mapping (defined but inactive):**
+
+| Target Field | Source Field | Notes |
+|---|---|---|
+| `externalPhoto` | `externalPhoto` | Full record copy |
+| `inPhoto` | *(recref)* | `ManExternalPhotoProcessingProvider.doc:externalPhoto` |
+| `skipInvalidPhoto` | Not mapped | String flag, not wired |
+
+**Output (defined but inactive):**
+
+| Variable | Type |
+|---|---|
+| `return` | `FmSystem.SysTypes:Result` |
+
+**Notes:** Because this step is disabled, the flow proceeds directly from a successful material validation to the broker document assembly and publish step. Photo reference validation is effectively bypassed in the current runtime implementation.
+
+---
+
+### 3.9 Step 9 — BRANCH on /return/result (Photo Validation Outcome) — TRUE Branch
+
+**Type:** BRANCH, SWITCH=`/return/result` (within the `true` branch of Step 3.7)
+
+**Note:** Because Step 3.8 (`validatePhotoReferences`) is disabled, the `return/result` value evaluated here is the value carried forward from `validateMaterialNumber` (Step 3.6). The `true` branch is therefore entered when material validation succeeded.
+
+#### 3.9.1 Sub-step: Broker Document Assembly MAP
+
+**Purpose:** Constructs the `ManExternalPhotoProcessingTrigger.doc:externalPhoto` broker document from the pipeline's `externalPhoto` record, incorporating the normalised material number (`outputMaterial`) and transforming the `fullRefresh` Boolean.
+
+**Mappings applied:**
+
+| Source Field | Target Field | Transformation |
+|---|---|---|
+| `externalPhoto/application` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/application` | Direct copy |
+| `externalPhoto/item[]` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/item[]` | Direct array copy |
+| `externalPhoto/createdBy` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/createdBy` | Direct copy |
+| `outputMaterial` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/materialNuimber` | Normalised material number from validator |
+| `return` (FmSystem.SysTypes:Result) | `return` | Pass-through copy |
+| `externalPhoto/fullRefresh` | MAPINVOKE input `input` | `WmTransformationServices:StringToBoolean` converts string→Boolean |
+| MAPINVOKE output `output` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/fullRefresh` | Boolean value placed in broker doc |
+
+#### 3.9.2 Sub-step: BRANCH on fullRefresh ($null branch)
+
+**Type:** BRANCH, SWITCH=`/ManExternalPhotoProcessingTrigger.doc:externalPhoto/externalPhoto/fullRefresh`
+
+**Purpose:** When `fullRefresh` evaluates to `$null` (i.e. the flag was not supplied or could not be converted), copies the raw `fullRefresh` value from the source `externalPhoto` directly into the broker document as a fallback.
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `$null` | `fullRefresh` is null | Copy `externalPhoto/fullRefresh` → broker doc `externalPhoto/fullRefresh` directly |
+| `$default` | Any non-null value | Copy `return` through unchanged |
+
+---
+
+### 3.10 Step 10 — pub.publish:publish
+
+**Service Called:** `pub.publish:publish` *(webMethods built-in)*
+
+**Purpose:** Publishes the assembled `ManExternalPhotoProcessingTrigger.doc:externalPhoto` document to the webMethods Broker, making it available for the trigger `ManExternalPhotoProcessingTrigger.trigger:processPhoto` to deliver to `ManExternalProcessingConsumer.service:processPhoto`.
+
+**Input Mapping:**
+
+| Target Field | Source / Value | Notes |
+|---|---|---|
+| `document` | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | Full assembled broker document |
+| `documentTypeName` | Hardcoded: `"ManExternalPhotoProcessingTrigger.doc:externalPhoto"` | Set via MAPSET Setter |
+| `local` | Not mapped | Optional; defaults to false (broker delivery) |
+| `delayUntilServiceSuccess` | Not mapped | Optional |
+
+**Output:** None explicitly captured.
+
+**Attribute Detail:**
+
+| Attribute | Value | Notes |
+|---|---|---|
+| MAPCOPY | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` → `document` | Full broker document copy |
+| MAPSET documentTypeName | `"ManExternalPhotoProcessingTrigger.doc:externalPhoto"` | Hardcoded string |
+
+---
+
+### 3.11 Step 11 — SEQUENCE EXIT-ON=DONE (Error Handler)
+
+**Type:** SEQUENCE, EXIT-ON=DONE
+
+**Purpose:** This sequence always executes (EXIT-ON=DONE exits regardless of success/failure of children), acting as the `finally`/`catch` block. It captures the last error from the pipeline and populates the `return` record with failure details.
+
+#### 3.11.1 Sub-step: pub.flow:getLastError
+
+**Service Called:** `pub.flow:getLastError` *(webMethods built-in)*
+
+**Purpose:** Retrieves the most recent exception/error from the Integration Server's pipeline error context.
+
+**Input:** None (empty MAP MODE=INPUT).
+**Output:** `lastError` — typed as `pub.event:exceptionInfo` recref, containing the `error` string field among others.
+
+#### 3.11.2 Sub-step: Error Result Population MAP
+
+**Purpose:** Assembles the failure `return` record from the captured error information.
+
+**Mappings applied:**
+
+| Source Field | Target Field | Notes |
+|---|---|---|
+| `lastError/error` | `return/message` | Error message string from exception info |
+| Hardcoded `"false"` | `return/result` | Sets result to failure; typed as xs:boolean reference |
+
+---
+
+### 3.12 Step 12 — BRANCH on /return/result (Error Notification)
+
+**Type:** BRANCH, SWITCH=`/return/result`
+
+**Purpose:** If the overall processing result is `false` (indicating a failure occurred), sends an error notification email.
+
+**Branch evaluated:**
+
+| Branch Name | Condition | Action |
+|---|---|---|
+| `false` | `return/result == "false"` | Invoke `ManExternalProcessingConsumer.utl:emailItem` |
+
+#### 3.12.1 Sub-step: ManExternalProcessingConsumer.utl:emailItem
+
+**Service Called:** `ManExternalProcessingConsumer.utl:emailItem`
+
+**Input Mapping:**
+
+| Target Field | Source Field | Notes |
+|---|---|---|
+| `content` | `externalPhoto/application` | Application identifier in email body |
+| `content1` | `externalPhoto/materialNuimber` | Material number in email body |
+| `content2` | `return/message` | Error message text |
+| `subject` | Hardcoded: `"External Photo Processing - Error receiving photos"` | Set via MAPSET Setter |
+
+---
+
+# 4. Data Models
+
+## 4.1 ManExternalPhotoProcessingProvider.doc:externalPhoto
+
+This is the primary inbound document type representing a photo processing request from an external photo provider. It is used as the service input (recref), as the input to `logAddManheimPhoto` and `validateMaterialNumber`, and as the basis for constructing the published broker document. The document wraps an inner `externalPhoto` record with the same name.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `externalPhoto` | record | IData | Outer wrapper record (top-level document envelope) |
+| `externalPhoto/application` | string | String | Identifier of the calling application / source system |
+| `externalPhoto/createdBy` | string | String | User or system identifier that created the photo record |
+| `externalPhoto/materialNuimber` | string | String | SAP material number associated with the photos. **Note: field name contains a typo — "Nuimber" instead of "Number". This typo is present in the source and must be preserved for compatibility.** |
+| `externalPhoto/fullRefresh` | object (Boolean) | java.lang.Boolean | Flag indicating whether this is a full refresh (replace all) rather than an incremental update. Nillable. |
+| `externalPhoto/item[]` | record array (dim=1) | IData[] | Array of individual photo item records. Record is closed (rec_closed=true). |
+| `externalPhoto/item[]/photoUrl` | string | String | URL reference to the photo asset |
+| `externalPhoto/item[]/photoType` | string | String | Type/category of the photo (e.g. exterior, interior) |
+| `externalPhoto/item[]/photoOrder` | string | String | Sequence/display order of the photo |
+
+## 4.2 ManExternalPhotoProcessingTrigger.doc:externalPhoto
+
+This is the broker document type published to the webMethods Broker via `pub.publish:publish`. It is assembled within the flow from the validated `externalPhoto` pipeline record and is structurally equivalent to the inbound document but sourced from a different package (`ManExternalPhotoProcessingTrigger`). It is the document delivered by trigger `ManExternalPhotoProcessingTrigger.trigger:processPhoto` to the subscribing consumer.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `externalPhoto` | record | IData | Outer wrapper (matching structure of source document) |
+| `externalPhoto/application` | string | String | Copied from source `externalPhoto/application` |
+| `externalPhoto/createdBy` | string | String | Copied from source `externalPhoto/createdBy` |
+| `externalPhoto/materialNuimber` | string | String | Populated from `outputMaterial` (normalised by `validateMaterialNumber`) |
+| `externalPhoto/fullRefresh` | object (Boolean) | java.lang.Boolean | Converted via `WmTransformationServices:StringToBoolean`; fallback copy from source if null |
+| `externalPhoto/item[]` | record array (dim=1) | IData[] | Copied from source `externalPhoto/item[]` |
+
+## 4.3 FmSystem.SysTypes:Result
+
+Standard result/response wrapper used as the output return type of this service and as the return value of all child validation services.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `result` | string | xs:boolean (string representation) | Processing outcome: `"true"` for success, `"false"` for failure |
+| `message` | string | String | Human-readable result or error message; populated from `lastError/error` on failure |
+
+> **Note:** The full field list of `FmSystem.SysTypes:Result` is inferred from usage in the flow mappings. The canonical definition resides in the `FmSystem` package which is not provided in the source files.
+
+## 4.4 pub.event:exceptionInfo
+
+Standard webMethods exception information document populated by `pub.flow:getLastError`.
+
+| Field Name | Type | Java Type | Description |
+|---|---|---|---|
+| `error` | string | String | Error message text from the last caught exception; mapped to `return/message` |
+
+> **Note:** Additional fields exist in `pub.event:exceptionInfo` (e.g. `errorType`, `service`, `packageName`, `pipeline`) but only `error` is explicitly mapped in this flow.
+
+---
+
+# 5. Dependent Services — Complete Reference
+
+## 5.1 ManExternalPhotoProcessingProvider.service:logAddManheimPhoto
+
+**Package:** ManExternalPhotoProcessingProvider
+**Service Type:** Flow service (inferred from package and naming convention)
+
+### 5.1.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `externalPhoto` | record | Inline record matching `ManExternalPhotoProcessingProvider.doc:externalPhoto/externalPhoto` structure |
+| Input | `externalPhoto/application` | string | — |
+| Input | `externalPhoto/createdBy` | string | — |
+| Input | `externalPhoto/materialNuimber` | string | — |
+| Input | `externalPhoto/fullRefresh` | object | java.lang.Boolean |
+| Input | `externalPhoto/item[]` | record array | Closed record (no sub-fields exposed) |
+| Output | *(none explicitly captured)* | — | Invoked for side-effect only |
+
+### 5.1.2 Implementation Notes / Internal Flow Steps
+
+- Receives the full `externalPhoto` record from the calling flow.
+- Performs logging of the inbound photo add request, likely to a database, file, or IS server log.
+- Is invoked **before** any validation steps, ensuring all inbound requests are logged regardless of subsequent validation outcome.
+- No output is consumed by the calling flow; the service is invoked purely for its logging side-effect.
+- Source definition is not provided; implementation details are inferred from usage context and naming convention.
+
+---
+
+## 5.2 ManExternalPhotoProcessingProvider.service:validateMaterialNumber
+
+**Package:** ManExternalPhotoProcessingProvider
+**Service Type:** Flow service (inferred)
+
+### 5.2.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `inputMaterial` | string | Raw material number string from `externalPhoto/materialNuimber` |
+| Output | `return` | record (recref) | `FmSystem.SysTypes:Result` — contains `result` and `message` |
+| Output | `outputMaterial` | string | Normalised/validated material number |
+
+### 5.2.2 Implementation Notes / Internal Flow Steps
+
+- Receives `inputMaterial` (mapped from `externalPhoto/materialNuimber`).
+- Validates the material number — likely against SAP via the WmSAP Adapter RFC call `getMaterail` (as indicated in the internal call chain metadata: `validateMaterialNumber → getMaterail`).
+- Returns `return/result = "true"` if the material number is valid and recognised; `"false"` otherwise.
+- Returns `outputMaterial` — the validated and potentially reformatted material number (e.g. zero-padded SAP material number).
+- The internal call to `getMaterail` (note: apparent typo for "getMaterial") implies an RFC or adapter service lookup against SAP.
+- `outputMaterial` is subsequently used in the broker document assembly to populate `externalPhoto/materialNuimber` in the published document.
+
+---
+
+## 5.3 ManExternalPhotoProcessingProvider.service:validatePhotoReferences *(DISABLED in flow)*
+
+**Package:** ManExternalPhotoProcessingProvider
+**Service Type:** Flow service (inferred)
+
+### 5.3.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `inPhoto` | record (recref) | `ManExternalPhotoProcessingProvider.doc:externalPhoto` |
+| Input | `skipInvalidPhoto` | string | Flag — whether to skip invalid photos rather than fail |
+| Input | `externalPhoto` | record | Full `externalPhoto` inline record |
+| Output | `return` | record (recref) | `FmSystem.SysTypes:Result` |
+
+### 5.3.2 Implementation Notes / Internal Flow Steps
+
+- **Currently disabled in the production flow** — does not execute at runtime.
+- Intended to validate the individual photo reference items within the `externalPhoto/item[]` array.
+- Would validate `photoUrl`, `photoType`, and `photoOrder` for each photo item.
+- `skipInvalidPhoto` flag (not currently mapped) suggests the service may have a mode to allow partial success — continuing processing with valid photos and skipping invalid ones.
+- Returns `return/result = "true"` if all (or acceptable) photo references pass validation.
+- Must be re-enabled and tested before any migration to production use of photo-level validation.
+
+---
+
+## 5.4 ManExternalProcessingConsumer.utl:emailItem
+
+**Package:** ManExternalProcessingConsumer
+**Service Type:** Utility flow service (inferred from `utl` namespace)
+
+### 5.4.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | `content` | string (optional) | Primary email body content — mapped from `externalPhoto/application` |
+| Input | `content1` | string | Secondary email body content — mapped from `externalPhoto/materialNuimber` |
+| Input | `content2` | string | Tertiary email body content — mapped from `return/message` (error text) |
+| Input | `subject` | string (optional) | Email subject line |
+| Output | *(none explicitly captured)* | — | Invoked for side-effect only |
+
+### 5.4.2 Implementation Notes / Internal Flow Steps
+
+- Utility service in the `ManExternalProcessingConsumer` package for sending alert/notification emails.
+- Invoked only on the `false` branch of the final result BRANCH — i.e. only when processing has failed.
+- Email subject is hardcoded as `"External Photo Processing - Error receiving photos"`.
+- `content` carries the application identifier; `content1` carries the material number; `content2` carries the error message from `lastError`.
+- Email recipients, SMTP configuration, and body template are managed internally within this utility service (not visible in the provided source).
+- Provides operational alerting for integration failures.
+
+---
+
+## 5.5 ManExternalProcessingConsumer.service:processPhoto *(Subscriber — not directly called)*
+
+**Package:** ManExternalProcessingConsumer
+**Service Type:** Trigger subscriber service
+
+### 5.5.1 Signature
+
+| Direction | Parameter | Type | Document Type |
+|---|---|---|---|
+| Input | *(broker document)* | record | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` |
+| Output | *(SAP delivery)* | — | Delivered via WmSAP Adapter RFC |
+
+### 5.5.2 Implementation Notes / Internal Flow Steps
+
+- Not directly invoked by `addManheimPhotos` — it is the **subscriber** of the published broker document.
+- Registered as the subscribing service for trigger `ManExternalPhotoProcessingTrigger.trigger:processPhoto`.
+- Receives the `ManExternalPhotoProcessingTrigger.doc:externalPhoto` document from the broker when the trigger fires.
+- Processes the photo data and delivers it to the SAP target system via the WmSAP Adapter using RFC calls.
+- Full implementation details are not available in the provided source files.
+
+---
+
+# 6. Built-in System Services Used
+
+| Service | Description |
+|---|---|
+| `pub.flow:savePipelineToFile` | Serialises the current pipeline (all variables) to a named file on the Integration Server filesystem. Used here as a debugging utility with hardcoded filename `"20150414a"`. |
+| `pub.flow:restorePipelineFromFile` | Deserialises a previously saved pipeline from a named file, restoring pipeline variables. **Disabled** in this flow. |
+| `pub.flow:getLastError` | Retrieves the most recent exception information from the IS pipeline error context, returning a `pub.event:exceptionInfo` record containing the error message and metadata. |
+| `pub.publish:publish` | Publishes a typed document to the webMethods Broker, making it available for trigger-based delivery to registered subscriber services. Requires `documentTypeName` and `document` as inputs. |
+| `WmTransformationServices:StringToBoolean` | Transforms a string representation of a Boolean (`"true"`/`"false"`) into a `java.lang.Boolean` object. Invoked inline as a MAPINVOKE within a pipeline MAP step to convert `externalPhoto/fullRefresh`. |
+
+---
+
+# 7. Pipeline Variable Lifecycle
+
+| Variable | Type | Lifecycle | Step |
+|---|---|---|---|
+| `externalPhoto` | record (IData) — `ManExternalPhotoProcessingProvider.doc:externalPhoto` inner record | **Created** on service entry from input parameter; available throughout entire flow | Entry (service input) |
+| `fileName` | string | **Created** via MAPSET (value: `"20150414a"`); used as input to `savePipelineToFile` | Step 3.1 |
+| `inputMaterial` | string | **Created** via MAPCOPY from `externalPhoto/materialNuimber` before `validateMaterialNumber`; consumed as input | Step 3.6 |
+| `return` | record — `FmSystem.SysTypes:Result` | **Created** as output of `validateMaterialNumber`; **modified** by error handler (Step 3.11) to set `result="false"` and populate `message`; **read** by terminal BRANCH | Steps 3.6, 3.11, 3.12 |
+| `outputMaterial` | string | **Created** as output of `validateMaterialNumber`; **consumed** in broker doc assembly MAP | Steps 3.6, 3.9.1 |
+| `ManExternalPhotoProcessingTrigger.doc:externalPhoto` | record (recref) — broker document | **Created** in broker doc assembly MAP; fields populated from `externalPhoto` and `outputMaterial`; **consumed** by `pub.publish:publish` | Steps 3.9.1, 3.10 |
+| `documentTypeName` | string | **Created** via MAPSET (value: `"ManExternalPhotoProcessingTrigger.doc:externalPhoto"`); consumed as input to `pub.publish:publish` | Step 3.10 |
+| `document` | record | **Created** via MAPCOPY from broker doc into publish input; consumed by `pub.publish:publish` | Step 3.10 |
+| `lastError` | record — `pub.event:exceptionInfo` | **Created** as output of `pub.flow:getLastError`; field `error` mapped to `return/message` | Step 3.11 |
+| `return/message` | string | **Created/Modified** in error handler via MAPCOPY from `lastError/error` | Step 3.11 |
+| `return/result` | string (boolean) | **Modified** to `"false"` via MAPSET in error handler | Step 3.11 |
+
+> **Note:** The `CLEANUP="true"` attribute on the top-level FLOW element causes the pipeline to be cleaned up (excess variables dropped) after service completion.
+
+---
+
+# 8. Error Handling Strategy
+
+## 8.1 Material Number Validation Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `validateMaterialNumber` returns `return/result = "false"` (invalid or unrecognised material number) |
+| Detection | BRANCH on `/return/result` — `$default` branch is taken (no `"true"` match) |
+| Action | The inner `SEQUENCE EXIT-ON=FAILURE` exits with failure state; control passes to sibling error handler sequence |
+| Service Called | `pub.flow:getLastError` (Step 3.11); `ManExternalProcessingConsumer.utl:emailItem` (Step 3.12) |
+| Result/Outcome | `return/result` set to `"false"`; `return/message` populated with error text; error notification email sent with subject "External Photo Processing - Error receiving photos" |
+
+## 8.2 Photo Reference Validation Failure *(Currently Non-operational)*
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `validatePhotoReferences` would return `return/result = "false"` if any photo reference was invalid |
+| Detection | BRANCH on `/return/result` within the `true` (material-valid) sequence — `$default` branch taken |
+| Action | Inner sequence fails; error handler captures the error |
+| Service Called | `pub.flow:getLastError`; `ManExternalProcessingConsumer.utl:emailItem` |
+| Result/Outcome | `return/result = "false"`; error email sent |
+| **Current Status** | **`validatePhotoReferences` is DISABLED — this error path is not active at runtime** |
+
+## 8.3 Publish Failure
+
+| Attribute | Detail |
+|---|---|
+| Trigger | `pub.publish:publish` throws an exception (e.g. Broker unavailable, document type not found) |
+| Detection | Exception propagates; `SEQUENCE EXIT-ON=FAILURE` exits with failure |
+| Action | `pub.flow:getLastError` captures the Broker/publish exception |
+| Service Called | `pub.flow:getLastError`; `ManExternalProcessingConsumer.utl:emailItem` |
+| Result/Outcome | `return/result = "false"`; `return/message` contains publish exception text; error email sent |
+
+## 8.4 General / Unhandled Exception
+
+| Attribute | Detail |
+|---|---|
+| Trigger | Any unhandled exception in any enabled step within the `EXIT-ON=FAILURE` sequence |
+| Detection | `SEQUENCE EXIT-ON=FAILURE` exits; outer `EXIT-ON=SUCCESS` does not succeed; `EXIT-ON=DONE` sequence always executes |
+| Action | `pub.flow:getLastError` retrieves exception details from IS error context |
+| Service Called | `pub.flow:getLastError`; `ManExternalProcessingConsumer.utl:emailItem` |
+| Result/Outcome | `return/result = "false"`; `return/message` = exception error string; error email dispatched to operations |
+| Audit | `auditsettings/onError: true` — IS audit logging is triggered on error despite general audit level being "off" |
+
+---
+
+# 9. Configuration Requirements for Deployment
+
+## 9.1 webMethods Broker Connection
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Broker Server | Must be reachable from IS host | Supports `pub.publish:publish` operation |
+| Broker Territory/Client Group | Must include `ManExternalPhotoProcessingTrigger` document type | Trigger delivery relies on active Broker |
+| Document Type Registration | `ManExternalPhotoProcessingTrigger.doc:externalPhoto` must be registered on Broker | Type name hardcoded in `pub.publish:publish` MAPSET |
+| Trigger Configuration | `ManExternalPhotoProcessingTrigger.trigger:processPhoto` must be active | Delivers published documents to subscriber |
+| Subscriber Registration | `ManExternalProcessingConsumer.service:processPhoto` must be registered as subscriber | Consumes broker messages |
+
+## 9.2 SAP Adapter Connection (WmSAP)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| WmSAP Adapter | Must be installed and licensed on IS | Required for RFC-based SAP delivery |
+| SAP Connection Alias | Must be configured in IS for target SAP system | Used by `getMaterail` and consumer `processPhoto` |
+| SAP RFC Function Module | RFC function for material lookup and photo data delivery must exist in SAP | Called by `validateMaterialNumber` → `getMaterail` |
+| SAP System ID / Client | Must match target SAP landscape (Dev/QA/Prod) | Adapter connection alias is environment-specific |
+| SAP Credentials | RFC user with authorisation for material read and photo write RFCs | Stored in IS adapter connection, not in flow |
+
+## 9.3 Pipeline Debug File Path
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| Filename | `"20150414a"` (hardcoded) | Written by `pub.flow:savePipelineToFile` on every invocation |
+| IS Working Directory | IS server must have write permissions to default pipeline file directory | Default: `<IS_HOME>/replicate/save/` |
+| Recommendation | **Remove or disable** `savePipelineToFile` step before production deployment | Legacy debug artefact; causes unnecessary I/O on every request |
+
+## 9.4 Email Notification (ManExternalProcessingConsumer.utl:emailItem)
+
+| Parameter | Requirement | Notes |
+|---|---|---|
+| SMTP Server | Must be configured within `ManExternalProcessingConsumer.utl:emailItem` or IS email settings | Required for error notification delivery |
+| Recipient Address(es) | Must be configured within `emailItem` service | Not visible in provided source |
+| Email Subject | Hardcoded: `"External Photo Processing - Error receiving photos"` | Cannot be changed without modifying the flow |
+
+## 9.5 Expected Input Payload Format
+
+The service input is typed as `ManExternalPhotoProcessingProvider.doc:externalPhoto`. A representative JSON-equivalent of the expected input structure is:
+
+```json
+{
+  "externalPhoto": {
+    "application": "ManheimPhotoSystem",
+    "createdBy": "photouser01",
+    "materialNuimber": "000000001234567890",
+    "fullRefresh": true,
+    "item": [
+      {
+        "photoUrl": "https://photos.manheim.com/vehicle/123456/exterior_front.jpg",
+        "photoType": "EXTERIOR_FRONT",
+        "photoOrder": "1"
+      },
+      {
+        "photoUrl": "https://photos.manheim.com/vehicle/123456/interior_dash.jpg",
+        "photoType": "INTERIOR_DASH",
+        "photoOrder": "2"
+      }
+    ]
+  }
+}
+```
+
+> **Important:** The field name `materialNuimber` (with the typo) must be used exactly as specified. Correcting the typo in the payload or document type would be a breaking change requiring coordinated update across all consumers and the SAP adapter mapping.
+
+---
+
+# 10. Platform Migration / Rebuild Guide
+
+## 10.1 Core Logic to Implement
+
+1. **Create inbound service endpoint** accepting the `externalPhoto` document structure as defined in section 4.1. Expose via HTTP/HTTPS REST or SOAP depending on target platform capability. Ensure the `materialNuimber` field name (with typo) is preserved for backward compatibility unless a coordinated rename is performed.
+2. **Implement logging step** equivalent to `logAddManheimPhoto` — log all inbound request fields (`application`, `createdBy`, `materialNuimber`, `fullRefresh`, and `item[]` array) to a persistent store (database, log aggregator, or audit trail) before any validation.
+3. **Implement material number validation** equivalent to `validateMaterialNumber`: accept `inputMaterial` string, call the SAP RFC function (equivalent of `getMaterail`) to verify the material number exists and is valid in SAP, return a boolean success indicator and the normalised `outputMaterial` string.
+4. **Implement SAP RFC call** (`getMaterail`): configure the SAP connectivity layer (JCo, SAP Cloud Connector, or equivalent) to call the appropriate SAP RFC function module, passing the raw material number and returning the SAP-normalised version.
+5. **Implement photo reference validation** equivalent to `validatePhotoReferences` (currently disabled — implement as new capability): validate each `item[]` entry for non-null `photoUrl`, valid `photoType` from allowed enum, and numeric `photoOrder`. Implement `skipInvalidPhoto` logic as a configurable flag.
+6. **Assemble the publish/event document**: after successful validation, construct the broker document equivalent (`ManExternalPhotoProcessingTrigger.doc:externalPhoto` structure), mapping `outputMaterial` → `materialNuimber`, converting `fullRefresh` to Boolean, and copying all other fields.
+7. **Implement publish/message dispatch**: publish the assembled document to a message broker (JMS topic, WMQ queue, Kafka topic, or equivalent). Include the `documentTypeName` as a message property or envelope header.
+8. **Implement subscriber/consumer service** (`processPhoto` equivalent): subscribe to the broker topic/queue, receive the `externalPhoto` document, and deliver photo data to SAP via the appropriate RFC or API.
+9. **Implement error capture and result population**: in a try/catch (or equivalent) block, capture any exception, extract the error message, and populate the response `return` object with `result=false` and `message=<error text>`.
+10. **Implement error notification**: on failure, trigger an email alert (or equivalent notification — ticketing system, monitoring alert) including `application`, `materialNuimber`, and error message. Subject: "External Photo Processing - Error receiving photos".
+11. **Remove debug pipeline save/restore**: do not replicate the `savePipelineToFile`/`restorePipelineFromFile` debug steps in the target platform.
+12. **Implement response mapping**: return the `FmSystem.SysTypes:Result`-equivalent response (`result` + `message`) to the original caller.
+
+## 10.2 Key Business Rules
+
+- **Material number validation is mandatory**: the flow must not publish or deliver photo data to SAP for an unrecognised material number. If validation fails, processing must stop and an error must be returned.
+- **Photo reference validation is optional (currently bypassed)**: the `validatePhotoReferences` step is disabled in the current implementation. Any migration should document this gap and decide whether to implement photo validation before go-live.
+- **Material number normalisation**: the `outputMaterial` from the validator (not the raw `materialNuimber` from input) must be used in the published document. This ensures SAP-standard material number formatting.
+- **fullRefresh flag handling**: the `fullRefresh` Boolean must be explicitly converted from its object/string representation. If conversion yields null, the raw value must be passed through as a fallback (as implemented in the `$null` BRANCH).
+- **Logging before validation**: the logging of the inbound request (`logAddManheimPhoto`) must occur before validation, ensuring all requests are logged regardless of outcome.
+- **Error notification on any failure**: any failure in material validation, photo validation, or publish must trigger an email notification. The error notification includes the application name, material number, and error message.
+- **Audit on error**: IS audit logging is configured to trigger on error (`auditsettings/onError: true`). Equivalent audit-on-failure behaviour should be implemented in the target platform.
+- **No retry logic**: `retry_max = 0`. The current implementation does not retry failed operations. If retries are desired on the target platform, this is a new capability addition.
+- **Decoupled delivery**: the publish step decouples the inbound service response from the SAP delivery. The caller receives a response (success/failure of publish) independently of whether SAP has processed the data.
+- **Typo preservation**: the field name `materialNuimber` (misspelled) must be treated as the canonical field name. Any rename must be a coordinated, versioned change across all source systems, document types, SAP mappings, and consumers.
+
+## 10.3 Package Dependencies Summary
+
+| Component | Package | Type / Notes |
+|---|---|---|
+| `addManheimPhotos` | ManExternalPhotoProcessingProvider | Top-level flow service — entry point |
+| `logAddManheimPhoto` | ManExternalPhotoProcessingProvider | Internal flow service — logging |
+| `validateMaterialNumber` | ManExternalPhotoProcessingProvider | Internal flow service — SAP material validation |
+| `validatePhotoReferences` | ManExternalPhotoProcessingProvider | Internal flow service — photo validation (currently disabled) |
+| `externalPhoto` (doc) | ManExternalPhotoProcessingProvider | Document type — inbound payload schema |
+| `getMaterail` | ManExternalPhotoProcessingProvider | Internal service — SAP RFC call (via WmSAP Adapter) |
+| `externalPhoto` (broker doc) | ManExternalPhotoProcessingTrigger | Broker document type — published message schema |
+| `processPhoto` (trigger) | ManExternalPhotoProcessingTrigger | webMethods Broker trigger — routes published docs to subscriber |
+| `processPhoto` (service) | ManExternalProcessingConsumer | Subscriber service — SAP delivery consumer |
+| `emailItem` | ManExternalProcessingConsumer | Utility service — error email notification |
+| `Result` | FmSystem | Shared document type — standard result/response record |
+| `pub.flow:savePipelineToFile` | WmPublic | Built-in IS service — pipeline debug utility |
+| `pub.flow:restorePipelineFromFile` | WmPublic | Built-in IS service — pipeline restore (disabled) |
+| `pub.flow:getLastError` | WmPublic | Built-in IS service — error retrieval |
+| `pub.publish:publish` | WmPublic | Built-in IS service — Broker publish |
+| `WmTransformationServices:StringToBoolean` | WmTransformationServices | Built-in transformation — string-to-Boolean conversion |
+| WmSAP Adapter | WmSAP | webMethods SAP Adapter — RFC connectivity to SAP |
+
+---
+
+# 11. Sequence Diagram
+
+The following diagram illustrates the complete end-to-end message flow for the `addManheimPhotos` integration, from the initial inbound call through internal validation steps, broker publication, trigger-based delivery, and SAP data submission. The error notification path is shown at the bottom.
+
+The integration spans three logical tiers: (1) the inbound provider tier (`ManExternalPhotoProcessingProvider`), (2) the messaging tier (webMethods Broker and Trigger), and (3) the consumer and target tier (`ManExternalProcessingConsumer` → SAP). The provider and consumer are decoupled; the provider completes after successful publish, independent of SAP processing time.
+
+```
+External             ManExternalPhoto          ManExternalPhoto         WmSAP           ManExternal         webMethods      ManExternal
+Caller               ProcessingProvider        ProcessingProvider       Adapter         PhotoProcessing      Broker          Processing
+(HTTP/SOAP)          .service:                 .service:                (SAP RFC)        Trigger             (pub.publish)   Consumer
+                     addManheimPhotos          [sub-services]                           processPhoto                        .service:
+                                                                                        (trigger)                           processPhoto → SAP
+   |                        |                        |                    |                  |                   |                |
+   |---[externalPhoto]------>|                        |                    |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |--savePipelineToFile()-->|                    |                  |                   |                |
+   |                        |<-----(file written)-----|                    |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |--logAddManheimPhoto()-->|                    |                  |                   |                |
+   |                        |  [externalPhoto record] |                    |                  |                   |                |
+   |                        |<----(log written)-------|                    |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |--validateMaterial------>|                    |                  |                   |                |
+   |                        |  Number(inputMaterial)  |                    |                  |                   |                |
+   |                        |                        |--getMaterail()----->|                  |                   |                |
+   |                        |                        |  [RFC call]         |--[RFC to SAP]--->|                   |                |
+   |                        |                        |                     |<-[SAP response]--|                   |                |
+   |                        |                        |<--(outputMaterial,  |                  |                   |                |
+   |                        |                        |    return/result)---|                  |                   |                |
+   |                        |<--(return/result,       |                    |                  |                   |                |
+   |                        |    outputMaterial)------|                    |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |              [BRANCH: result==true]             |                    |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |  [Assemble broker doc: ManExternalPhotoProcessingTrigger.doc:externalPhoto]       |                |
+   |                        |  [Map: application, createdBy, item[], outputMaterial→materialNuimber, fullRefresh]                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |--pub.publish:publish()----------------------------------->|                   |                |
+   |                        |  [documentTypeName=ManExternalPhotoProcessingTrigger.doc:externalPhoto]        |                |
+   |                        |                                                           |--[deliver doc]--->|                |
+   |                        |<--(publish success)-------------------------------------->|                   |                |
+   |                        |                                                                               |--[trigger]---->|
+   |                        |                                                                               |   fires        |
+   |                        |                                                                               |                |--processPhoto()-->
+   |                        |                                                                               |                |  [externalPhoto]
+   |                        |                                                                               |                |--[RFC to SAP]---->
+   |                        |                                                                               |                |                 SAP
+   |                        |                                                                               |                |<--(SAP ack)------
+   |<--(return/result=true)-|                        |                    |                  |              |                |
+   |                        |                        |                    |                  |              |                |
+   :  [ON FAILURE PATH]     :                        :                    :                  :              :                :
+   |                        |                        |                    |                  |                   |                |
+   |                        |--pub.flow:getLastError()|                   |                  |                   |                |
+   |                        |<--(lastError/error)-----|                   |                  |                   |                |
+   |                        |  [return/result="false", return/message=error]                 |                   |                |
+   |                        |                        |                    |                  |                   |                |
+   |                        |--emailItem()---------->|                    |                  |                   |                |
+   |                        |  [subject="External Photo Processing        |                  |                   |                |
+   |                        |   - Error receiving photos",               |                  |                   |                |
+   |                        |   content=application,                     |                  |                   |                |
+   |                        |   content1=materialNuimber,                |                  |                   |                |
+   |                        |   content2=error message]                  |                  |                   |                |
+   |                        |<--(email sent)---------|                   |                  |                   |                |
+   |<--(return/result=false)-|                       |                   |                  |                   |                |
+   |                        |                        |                    |                  |                   |                |
+```
+
+---
+
+# 12. Appendix — Flow Control Structure
+
+The following ASCII tree represents the complete nested structure of the `addManheimPhotos` flow as parsed from `flow.xml`, showing every INVOKE, MAP, SEQUENCE, and BRANCH node with their EXIT conditions and DISABLED status. Indentation reflects nesting depth.
+
+```
+FLOW [CLEANUP=true]
+│
+├── INVOKE  pub.flow:savePipelineToFile
+│   ├── MAP [INPUT]
+│   │   └── MAPSET: fileName = "20150414a"
+│   └── MAP [OUTPUT] (empty)
+│
+├── INVOKE  pub.flow:restorePipelineFromFile  *** DISABLED ***
+│   ├── MAP [INPUT]
+│   │   └── MAPSET: fileName = "20150414a"
+│   └── MAP [OUTPUT] (empty)
+│
+├── INVOKE  ManExternalPhotoProcessingProvider.service:logAddManheimPhoto
+│   ├── MAP [INPUT]
+│   │   └── MAPCOPY: /externalPhoto → /externalPhoto
+│   └── MAP [OUTPUT] (empty)
+│
+├── SEQUENCE [EXIT-ON=SUCCESS]  ← outer try/catch wrapper
+│   │
+│   ├── SEQUENCE [EXIT-ON=FAILURE]  ← main processing; fails-fast
+│   │   │
+│   │   ├── INVOKE  ManExternalPhotoProcessingProvider.service:validateMaterialNumber
+│   │   │   ├── MAP [INPUT]
+│   │   │   │   └── MAPCOPY: /externalPhoto/materialNuimber → /inputMaterial
+│   │   │   └── MAP [OUTPUT] (empty)
+│   │   │
+│   │   └── BRANCH [SWITCH=/return/result]
+│   │       │
+│   │       ├── SEQUENCE [NAME="true", EXIT-ON=FAILURE]  ← material valid path
+│   │       │   │
+│   │       │   ├── INVOKE  ManExternalPhotoProcessingProvider.service:validatePhotoReferences
+│   │       │   │   *** DISABLED ***
+│   │       │   │   ├── MAP [INPUT]
+│   │       │   │   │   └── MAPCOPY: /externalPhoto → /externalPhoto
+│   │       │   │   └── MAP [OUTPUT] (empty)
+│   │       │   │
+│   │       │   └── BRANCH [SWITCH=/return/result]
+│   │       │       │
+│   │       │       ├── SEQUENCE [NAME="true", EXIT-ON=FAILURE]  ← photos valid path
+│   │       │       │   │   (COMMENT: "Succes")
+│   │       │       │   │
+│   │       │       │   ├── MAP [STANDALONE]  ← broker document assembly
+│   │       │       │   │   ├── MAPCOPY: /externalPhoto/application
+│   │       │       │   │   │       → /ManExternalPhotoProcessingTrigger.doc:externalPhoto/
+│   │       │       │   │   │           externalPhoto/application
+│   │       │       │   │   ├── MAPCOPY: /externalPhoto/item[]
+│   │       │       │   │   │       → /ManExternalPhotoProcessingTrigger.doc:externalPhoto/
+│   │       │       │   │   │           externalPhoto/item[]
+│   │       │       │   │   ├── MAPCOPY: /externalPhoto/createdBy
+│   │       │       │   │   │       → /ManExternalPhotoProcessingTrigger.doc:externalPhoto/
+│   │       │       │   │   │           externalPhoto/createdBy
+│   │       │       │   │   ├── MAPCOPY: /return → /return
+│   │       │       │   │   ├── MAPCOPY: /outputMaterial
+│   │       │       │   │   │       → /ManExternalPhotoProcessingTrigger.doc:externalPhoto/
+│   │       │       │   │   │           externalPhoto/materialNuimber
+│   │       │       │   │   └── MAPINVOKE: WmTransformationServices:StringToBoolean
+│   │       │       │   │       ├── MAP [INVOKEINPUT]
+│   │       │       │   │       │   └── MAPCOPY: /externalPhoto/fullRefresh → /input
+│   │       │       │   │       └── MAP [INVOKEOUTPUT]
+│   │       │       │   │           └── MAPCOPY: /output
+│   │       │       │   │                   → /ManExternalPhotoProcessingTrigger.doc:
+│   │       │       │   │                       externalPhoto/externalPhoto/fullRefresh
+│   │       │       │   │
+│   │       │       │   ├── BRANCH [SWITCH=/ManExternalPhotoProcessingTrigger.doc:
+│   │       │       │   │           externalPhoto/externalPhoto/fullRefresh]
+│   │       │       │   │   │
+│   │       │       │   │   ├── SEQUENCE [NAME="$null", EXIT-ON=
